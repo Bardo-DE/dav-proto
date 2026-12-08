@@ -1,0 +1,46 @@
+[package]
+name = "dav-proto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "WebDAV, CalDAV and CardDAV as text, with no I/O: request bodies built as strings, multistatus replies read from &str with each property's status, RFC 6578 sync-collection, and discovery as a state machine."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Bardo-DE/dav-proto"
+documentation = "https://docs.rs/dav-proto"
+readme = "README.md"
+keywords = ["webdav", "caldav", "carddav", "sans-io", "multistatus"]
+categories = ["parser-implementations", "network-programming", "web-programming"]
+include = ["src/**", "LICENSE-*", "README.md", "CHANGELOG.md", "Cargo.toml"]
+
+[features]
+# The requests as `http::Request<String>`, for a caller on the `http` crate's types.
+http = ["dep:http"]
+# The discovery walk (principal, home sets, collections) as a state machine over those requests.
+discover = ["http"]
+
+[dependencies]
+roxmltree = "0.21"
+thiserror = "2"
+http = { version = "1", optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unused_lifetimes = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "warn"
+clone_on_ref_ptr = "warn"
+if_then_some_else_none = "warn"
+map_err_ignore = "warn"
+unused_result_ok = "warn"
+too_long_first_doc_paragraph = "warn"
+# `assert!(x.is_empty())` reads as the claim it makes; the suggested form does not.
+assert_is_empty = "allow"

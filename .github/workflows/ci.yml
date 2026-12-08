@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        toolchain: ["1.85", stable]
+        toolchain: ["1.88", stable]
         features: ["--all-features", "--no-default-features"]
     steps:
       - uses: actions/checkout@v4

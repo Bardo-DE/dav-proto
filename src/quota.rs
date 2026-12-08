@@ -1,25 +1,48 @@
-//! A collection's quota, read from a parsed [`Multistatus`]: `quota-used-bytes` and
-//! `quota-available-bytes` (RFC 4331). The request side is [`crate::propfind`] with
-//! [`crate::names::QUOTA_USED`] and [`crate::names::QUOTA_AVAILABLE`].
+use crate::{Error, Multistatus, PropName};
+use std::str::FromStr;
 
-use crate::Multistatus;
-use crate::names::{QUOTA_AVAILABLE, QUOTA_USED};
-
-/// A collection's quota; a field is `None` when the server did not give it (or gave no number).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// A collection's quota (RFC 4331).
+///
+/// Ask for [`PropName::QUOTA_USED_BYTES`] and [`PropName::QUOTA_AVAILABLE_BYTES`] with a
+/// [`Propfind`](crate::Propfind), then read the reply. A field is `None` when the server did
+/// not give it.
+///
+/// ```
+/// use dav_proto::Quota;
+///
+/// let body = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/</d:href>
+///   <d:propstat><d:prop>
+///     <d:quota-used-bytes>5368709</d:quota-used-bytes>
+///     <d:quota-available-bytes>10737418240</d:quota-available-bytes>
+///   </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+/// </d:response></d:multistatus>"#;
+/// let quota: Quota = body.parse()?;
+/// assert_eq!(quota.used, Some(5_368_709));
+/// # Ok::<(), dav_proto::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Quota {
     /// `quota-used-bytes`.
     pub used: Option<u64>,
-    /// `quota-available-bytes`: what is left, `None` also for a server without a limit.
+    /// `quota-available-bytes`. `None` also for a server with no limit.
     pub available: Option<u64>,
 }
 
-/// The quota the first response reports.
-#[must_use]
-pub fn quota(status: &Multistatus) -> Quota {
-    let number = |name| status.first_found(name).and_then(|v| v.trim().parse().ok());
-    Quota {
-        used: number(QUOTA_USED),
-        available: number(QUOTA_AVAILABLE),
+impl From<&Multistatus> for Quota {
+    /// Reads the quota the first response reports.
+    fn from(reply: &Multistatus) -> Self {
+        let number = |name: &PropName| reply.first_value(name).and_then(|v| v.parse().ok());
+        Quota {
+            used: number(&PropName::QUOTA_USED_BYTES),
+            available: number(&PropName::QUOTA_AVAILABLE_BYTES),
+        }
+    }
+}
+
+impl FromStr for Quota {
+    type Err = Error;
+
+    fn from_str(body: &str) -> Result<Self, Error> {
+        Ok(Quota::from(&body.parse::<Multistatus>()?))
     }
 }

@@ -1,98 +1,98 @@
-//! Discovery (feature `discover`): where an account's calendars, address books and files are.
+//! Discovery (feature `discover`): finding where an account's calendars and address books are,
+//! starting from one URL a person typed.
 //!
-//! The place is found from an endpoint a person typed. [`Walk`] is the one state machine for it,
-//! with no IO: it yields the next request, takes the reply, and ends with what it found, so the caller keeps
-//! only the sending (and the credential every request needs).
-//!
-//! The walk is RFC 5397 and 4791/6352: PROPFIND the endpoint for `current-user-principal` and
-//! the home sets; when the endpoint names no home, PROPFIND the principal for them; and, for
-//! [`Reach::Collections`], PROPFIND each home at depth 1 for the calendars or address books in
-//! it. The readers it uses ([`current_user_principal`], [`home_set`], [`collections`]) are
-//! public for a caller that has a [`Multistatus`] already.
+//! [`Walk`] does the work as a state machine with no I/O. It hands you the next request, you
+//! send it, and you give back the status and body. When it has no more requests, it has found
+//! what there was to find.
 //!
 //! ```
-//! use dav_proto::discover::{Next, Reach, Scope, Walk};
-//! use http::{Response, Uri};
+//! use dav_proto::discover::{Home, Reach, Uri, Walk};
 //!
-//! let endpoint: Uri = "https://dav.example.test/dav/".parse()?;
-//! let (mut walk, first) = Walk::start(endpoint, Reach::Principal, &[], Scope::SameOrigin);
-//! assert_eq!(first.method(), "PROPFIND");
-//! let reply = Response::builder().status(207).body(
-//!     br#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href>
-//!     <d:propstat><d:prop><d:current-user-principal><d:href>/dav/p/ada/</d:href>
-//!     </d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
-//!     </d:response></d:multistatus>"#.to_vec())?;
-//! let Next::Done(found) = walk.advance(&reply)? else { panic!("one request") };
+//! # let canned = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href>
+//! #   <d:propstat><d:prop><d:current-user-principal><d:href>/dav/p/ada/</d:href>
+//! #   </d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+//! #   </d:response></d:multistatus>"#;
+//! let endpoint: Uri = "https://dav.example.com/dav/".parse()?;
+//! let mut walk = Walk::new(endpoint, Reach::Principal, &[]);
+//!
+//! while let Some(request) = walk.next_request() {
+//!     // Send `request` with your HTTP client, adding your credentials, then
+//!     // hand back the status and the body of the reply.
+//! #   let _ = &request;
+//! #   let (status, body) = (207, canned);
+//!     walk.receive(status, body)?;
+//! }
+//!
+//! let found = walk.finish();
 //! assert_eq!(found.principal.unwrap().path(), "/dav/p/ada/");
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! The walk follows RFC 5397 and RFCs 4791 and 6352: ask the endpoint for the
+//! `current-user-principal` and the home sets; if it names no home, ask the principal; and,
+//! for [`Reach::Collections`], list each home for the calendars or address books in it.
+//!
+//! Every request carries a full URL, so `http::Request::try_from(request)` (feature `http`)
+//! converts it for a client built on the `http` crate.
 
-use crate::http::bytes;
-use crate::names::{
-    ADDRESSBOOK_HOME_SET, CALENDAR_COLOR, CALENDAR_HOME_SET, CURRENT_USER_PRINCIPAL, DAV,
-    DISPLAYNAME, RESOURCETYPE,
-};
-use crate::{Depth, Multistatus, parse_multistatus};
-use ::http::{Request, Response, Uri};
+use crate::{Depth, Multistatus, PropName, Propfind, Request, Resource};
 use std::collections::VecDeque;
 
-/// Which home set to read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub use http::Uri;
+
+/// Which kind of home to look for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Home {
-    /// `calendar-home-set` (`CalDAV`).
+    /// Calendars (`calendar-home-set`).
     Calendar,
-    /// `addressbook-home-set` (`CardDAV`).
+    /// Address books (`addressbook-home-set`).
     Addressbook,
 }
 
 impl Home {
-    /// The home set's property name.
-    #[must_use]
-    pub fn property(self) -> &'static str {
+    fn property(self) -> PropName {
         match self {
-            Home::Calendar => CALENDAR_HOME_SET,
-            Home::Addressbook => ADDRESSBOOK_HOME_SET,
+            Home::Calendar => PropName::CALENDAR_HOME_SET,
+            Home::Addressbook => PropName::ADDRESSBOOK_HOME_SET,
         }
     }
 
-    fn collection_type(self) -> &'static str {
+    fn resource(self) -> Resource {
         match self {
-            Home::Calendar => "urn:ietf:params:xml:ns:caldav:calendar",
-            Home::Addressbook => "urn:ietf:params:xml:ns:carddav:addressbook",
+            Home::Calendar => Resource::Calendar,
+            Home::Addressbook => Resource::AddressBook,
         }
     }
 }
 
-/// The principal URL, as written (a path or a URL).
+/// The principal's URL as the reply wrote it (a path or a URL), if it names one.
 #[must_use]
-pub fn current_user_principal(status: &Multistatus) -> Option<String> {
-    status
-        .first_found_items(CURRENT_USER_PRINCIPAL)?
-        .iter()
-        .find(|item| !item.starts_with(DAV))
-        .cloned()
+pub fn current_user_principal(reply: &Multistatus) -> Option<String> {
+    reply
+        .first_hrefs(&PropName::CURRENT_USER_PRINCIPAL)
+        .into_iter()
+        .next()
+        .map(str::to_owned)
 }
 
-/// The home-set hrefs of `home`, in order, each whole (an href with a space in it is one).
-pub fn home_set(status: &Multistatus, home: Home) -> Vec<String> {
-    status
-        .first_found_items(home.property())
-        .map(<[String]>::to_vec)
-        .unwrap_or_default()
+/// The home-set hrefs for `home`, in order, each kept whole.
+#[must_use]
+pub fn home_set(reply: &Multistatus, home: Home) -> Vec<String> {
+    reply
+        .first_hrefs(&home.property())
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
-/// The hrefs among the responses whose `resourcetype` is a `home` collection (a calendar or an
-/// address book): what a PROPFIND at depth 1 on the home lists.
+/// The hrefs in `reply` that are calendars or address books, as `home` says: what a `PROPFIND`
+/// at depth 1 on a home lists.
 #[must_use]
-pub fn collections(status: &Multistatus, home: Home) -> Vec<String> {
-    status
-        .responses
+pub fn collections(reply: &Multistatus, home: Home) -> Vec<String> {
+    reply
         .iter()
-        .filter(|r| {
-            r.found(RESOURCETYPE)
-                .is_some_and(|t| t.split_whitespace().any(|k| k == home.collection_type()))
-        })
-        .map(|r| r.href.clone())
+        .filter(|response| response.resources().contains(&home.resource()))
+        .map(|response| response.href().to_owned())
         .collect()
 }
 
@@ -103,21 +103,23 @@ pub enum Reach {
     Principal,
     /// The principal's home sets.
     Homes,
-    /// The collections in the home sets. A home the server names none of is read as the
-    /// endpoint itself, and an endpoint that is itself a collection is its own only member.
+    /// The calendars or address books in the home sets. A server that names no home is read
+    /// as if the endpoint were one, and an endpoint that is itself a collection is its own
+    /// only member.
     Collections,
 }
 
-/// Which hosts a walk follows an href to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which hosts a walk may follow an href to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
-    /// Only the endpoint's own scheme, host and port: the walk never sends to another.
+    /// Only the endpoint's own scheme, host and port. Nothing is ever sent to another host.
+    #[default]
     SameOrigin,
-    /// Wherever the server points (iCloud keeps each account's homes on another host).
+    /// Wherever the server points. iCloud keeps each account's homes on another host.
     Anywhere,
 }
 
-/// A calendar or address book in a home set.
+/// A calendar or address book found in a home.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collection {
     /// Which kind of home it was listed in.
@@ -126,9 +128,9 @@ pub struct Collection {
     pub href: String,
     /// Its URL, with the trailing slash of a collection.
     pub url: Uri,
-    /// `displayname`, when the server gave a non-empty one.
+    /// Its `displayname`, when the server gave a non-empty one.
     pub display_name: Option<String>,
-    /// `calendar-color` as the server wrote it, when it gave one.
+    /// Its `calendar-color`, when the server gave one.
     pub color: Option<String>,
 }
 
@@ -146,6 +148,7 @@ pub struct Found {
 
 impl Found {
     /// The homes the server named for `home`.
+    #[must_use]
     pub fn homes_of(&self, home: Home) -> &[Uri] {
         self.homes
             .iter()
@@ -154,30 +157,22 @@ impl Found {
     }
 }
 
-/// What the walk does next.
-#[derive(Debug)]
-pub enum Next {
-    /// Send this request (with the credential) and give the reply to [`Walk::advance`].
-    Ask(Request<Vec<u8>>),
-    /// The walk is over.
-    Done(Found),
-}
-
 /// Why a reply ended the walk.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    /// The server refused the credential (401 or 403).
-    #[error("the server refused the account")]
+    /// The server refused the credentials (401 or 403).
+    #[error("the server refused the credentials")]
     Unauthorized,
-    /// The server answered with this status, which is neither a success nor a refusal.
+    /// The server answered with a status that is neither a success nor a refusal.
     #[error("the server answered {0}")]
     Status(u16),
     /// A success whose body was not a multistatus.
-    #[error("the server's answer could not be read")]
+    #[error("the reply is not a multistatus")]
     Unreadable(#[source] crate::Error),
 }
 
-/// The discovery state machine.
+/// The discovery state machine. See the [module docs](self) for the loop to drive it with.
 #[derive(Debug)]
 pub struct Walk {
     endpoint: Uri,
@@ -185,6 +180,7 @@ pub struct Walk {
     reach: Reach,
     wants: Vec<Home>,
     stage: Stage,
+    pending: Option<Request>,
     principal: Option<Uri>,
     homes: Vec<(Home, Vec<Uri>)>,
     collections: Vec<Collection>,
@@ -192,104 +188,138 @@ pub struct Walk {
 
 #[derive(Debug)]
 enum Stage {
-    /// The reply to the request at the endpoint.
+    /// Waiting for the reply from the endpoint.
     Endpoint,
-    /// The reply to the request at the principal, for the homes the endpoint did not name.
+    /// Waiting for the reply from the principal, for the homes the endpoint did not name.
     Principal(Vec<Home>),
-    /// The reply to the listing of the home at `.1`, a home of kind `.0`; the rest are still to
-    /// list.
+    /// Waiting for the listing of a home; the rest are still to list.
     Listing(Home, Uri, VecDeque<(Home, Uri)>),
+    /// Nothing more to ask.
     Done,
 }
 
 impl Walk {
-    /// Starts a walk from `endpoint` (an absolute URL) to `reach`, reading the `wants` homes
-    /// (none for [`Reach::Principal`]). Returns the walk and its first request.
-    pub fn start(
-        endpoint: Uri,
-        reach: Reach,
-        wants: &[Home],
-        scope: Scope,
-    ) -> (Self, Request<Vec<u8>>) {
-        let mut props = vec![CURRENT_USER_PRINCIPAL];
+    /// Starts a walk from `endpoint`, an absolute URL, to `reach`, looking for the `homes`
+    /// asked for (none for [`Reach::Principal`]). The first request is ready at once.
+    #[must_use]
+    pub fn new(endpoint: Uri, reach: Reach, homes: &[Home]) -> Self {
+        let mut first = Propfind::new(endpoint.to_string()).prop(PropName::CURRENT_USER_PRINCIPAL);
         if reach != Reach::Principal {
-            props.extend(wants.iter().map(|home| home.property()));
+            first = first.props(homes.iter().map(|home| home.property()));
         }
-        let first = bytes::propfind(endpoint.clone(), Depth::Zero, &props);
-        let walk = Walk {
+        Walk {
             endpoint,
-            scope,
+            scope: Scope::default(),
             reach,
-            wants: wants.to_vec(),
+            wants: homes.to_vec(),
             stage: Stage::Endpoint,
+            pending: Some(first.build()),
             principal: None,
             homes: Vec::new(),
             collections: Vec::new(),
-        };
-        (walk, first)
+        }
     }
 
-    /// The principal, once the endpoint's reply has been read: it stays known when a later
-    /// reply fails, for a caller that goes on without the rest.
-    pub fn principal(&self) -> Option<&Uri> {
-        self.principal.as_ref()
+    /// Sets which hosts the walk may follow an href to. The default is [`Scope::SameOrigin`].
+    #[must_use]
+    pub fn scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
+        self
     }
 
-    /// Takes the reply to the last request. An error ends the walk.
+    /// The request waiting for a reply, or `None` when the walk is over.
+    ///
+    /// It stays the same until you call [`receive`](Walk::receive).
+    #[must_use]
+    pub fn next_request(&self) -> Option<Request> {
+        self.pending.clone()
+    }
+
+    /// Takes the reply to the request from [`next_request`](Walk::next_request): its HTTP
+    /// status and its body.
+    ///
+    /// An error ends the walk, and [`finish`](Walk::finish) then gives what was found before
+    /// it. Calling this when the walk is over does nothing.
     ///
     /// # Errors
     ///
-    /// Fails with [`Error`] when the reply is a refusal (401 or 403), another failing
-    /// status, or a success whose body is not a multistatus.
-    pub fn advance(&mut self, reply: &Response<Vec<u8>>) -> Result<Next, Error> {
+    /// Fails when the reply is a refusal (401 or 403), another failing status, or a success
+    /// whose body is not a multistatus.
+    pub fn receive(&mut self, status: u16, body: &str) -> Result<(), Error> {
         let stage = std::mem::replace(&mut self.stage, Stage::Done);
+        self.pending = None;
+        if matches!(stage, Stage::Done) {
+            return Ok(());
+        }
+        let reply = read(status, body)?;
         match stage {
-            Stage::Endpoint => Ok(self.endpoint_replied(&read(reply)?)),
+            Stage::Endpoint => self.endpoint_replied(&reply),
             Stage::Principal(missing) => {
-                let status = read(reply)?;
                 let base = self
                     .principal
                     .clone()
                     .unwrap_or_else(|| self.endpoint.clone());
                 for home in missing {
-                    self.name_homes(home, &status, &base);
+                    self.name_homes(home, &reply, &base);
                 }
-                Ok(self.homes_known())
+                self.homes_known();
             }
             Stage::Listing(home, url, rest) => {
-                self.listed(home, &read(reply)?, &url);
-                Ok(self.list_next(rest))
+                self.listed(home, &reply, &url);
+                self.list_next(rest);
             }
-            Stage::Done => Ok(Next::Done(self.found())),
+            Stage::Done => {}
+        }
+        Ok(())
+    }
+
+    /// The principal, once the endpoint's reply has been read. It stays known when a later
+    /// reply fails.
+    #[must_use]
+    pub fn principal(&self) -> Option<&Uri> {
+        self.principal.as_ref()
+    }
+
+    /// Ends the walk and returns what it found. After an error, this is what was found
+    /// before it.
+    #[must_use]
+    pub fn finish(self) -> Found {
+        Found {
+            principal: self.principal,
+            homes: self.homes,
+            collections: self.collections,
         }
     }
 
-    fn endpoint_replied(&mut self, status: &Multistatus) -> Next {
-        self.principal = current_user_principal(status)
+    fn endpoint_replied(&mut self, reply: &Multistatus) {
+        self.principal = current_user_principal(reply)
             .and_then(|href| self.resolve(&self.endpoint, &href, false));
         if self.reach == Reach::Principal {
-            return Next::Done(self.found());
+            return;
         }
+        let endpoint = self.endpoint.clone();
         let mut missing = Vec::new();
         for home in self.wants.clone() {
-            if !self.name_homes(home, status, &self.endpoint.clone()) {
+            if !self.name_homes(home, reply, &endpoint) {
                 missing.push(home);
             }
         }
-        match (&self.principal, missing.is_empty()) {
-            (Some(principal), false) => {
-                let props: Vec<&str> = missing.iter().map(|home| home.property()).collect();
-                let request = bytes::propfind(principal.clone(), Depth::Zero, &props);
+        let principal = self.principal.clone();
+        match principal {
+            Some(principal) if !missing.is_empty() => {
+                let request = Propfind::new(principal.to_string())
+                    .props(missing.iter().map(|home| home.property()))
+                    .build();
                 self.stage = Stage::Principal(missing);
-                Next::Ask(request)
+                self.pending = Some(request);
             }
             _ => self.homes_known(),
         }
     }
 
-    /// Records the homes `status` names for `home`; whether it named any.
-    fn name_homes(&mut self, home: Home, status: &Multistatus, base: &Uri) -> bool {
-        let hrefs = home_set(status, home);
+    /// Records the homes `reply` names for `home`, and says whether it named any.
+    fn name_homes(&mut self, home: Home, reply: &Multistatus, base: &Uri) -> bool {
+        let hrefs = home_set(reply, home);
         let mut urls: Vec<Uri> = Vec::new();
         for href in &hrefs {
             if let Some(url) = self.resolve(base, href, true)
@@ -307,9 +337,9 @@ impl Walk {
         self.homes.push((home, urls));
     }
 
-    fn homes_known(&mut self) -> Next {
+    fn homes_known(&mut self) {
         if self.reach == Reach::Homes {
-            return Next::Done(self.found());
+            return;
         }
         let mut queue = VecDeque::new();
         for home in self.wants.clone() {
@@ -321,7 +351,7 @@ impl Walk {
             }
             queue.extend(urls.into_iter().map(|url| (home, url)));
         }
-        self.list_next(queue)
+        self.list_next(queue);
     }
 
     fn found_homes(&self, home: Home) -> Vec<Uri> {
@@ -332,17 +362,20 @@ impl Walk {
             .unwrap_or_default()
     }
 
-    fn list_next(&mut self, mut queue: VecDeque<(Home, Uri)>) -> Next {
+    fn list_next(&mut self, mut queue: VecDeque<(Home, Uri)>) {
         let Some((home, url)) = queue.pop_front() else {
-            return Next::Done(self.found());
+            return;
         };
-        let request = bytes::propfind(
-            url.clone(),
-            Depth::One,
-            &[RESOURCETYPE, DISPLAYNAME, CALENDAR_COLOR],
-        );
-        self.stage = Stage::Listing(home, url.clone(), queue);
-        Next::Ask(request)
+        let request = Propfind::new(url.to_string())
+            .depth(Depth::One)
+            .props([
+                PropName::RESOURCETYPE,
+                PropName::DISPLAYNAME,
+                PropName::CALENDAR_COLOR,
+            ])
+            .build();
+        self.stage = Stage::Listing(home, url, queue);
+        self.pending = Some(request);
     }
 
     fn listed(&mut self, home: Home, listing: &Multistatus, base: &Uri) {
@@ -353,36 +386,28 @@ impl Walk {
             if self.collections.iter().any(|c| c.url == url) {
                 continue;
             }
-            let response = listing.responses.iter().find(|r| r.href == href);
-            let text = |name: &str| {
+            let response = listing.get(&href);
+            let text = |name: &PropName| {
                 response
-                    .and_then(|r| r.found(name))
+                    .and_then(|r| r.value(name))
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .map(str::to_owned)
             };
             self.collections.push(Collection {
                 home,
-                display_name: text(DISPLAYNAME),
-                color: text(CALENDAR_COLOR),
+                display_name: text(&PropName::DISPLAYNAME),
+                color: text(&PropName::CALENDAR_COLOR),
                 href,
                 url,
             });
         }
     }
 
-    fn found(&mut self) -> Found {
-        self.stage = Stage::Done;
-        Found {
-            principal: self.principal.clone(),
-            homes: std::mem::take(&mut self.homes),
-            collections: std::mem::take(&mut self.collections),
-        }
-    }
-
-    /// The URL an href names in a reply from `base`: a path on `base`'s origin, or a URL. A space
-    /// in it is written `%20`. `None` for what is not a web URL, or (with [`Scope::SameOrigin`])
-    /// for another origin than the endpoint's. With `collection`, a trailing slash is added.
+    /// The URL an href names in a reply from `base`: a path on `base`'s origin, or a URL. A
+    /// space in it is written `%20`. `None` for what is not a web URL, or (with
+    /// [`Scope::SameOrigin`]) for another origin than the endpoint's. With `collection`, a
+    /// trailing slash is added.
     fn resolve(&self, base: &Uri, href: &str, collection: bool) -> Option<Uri> {
         let href = href.trim();
         if href.is_empty() {
@@ -423,12 +448,10 @@ fn origin(uri: &Uri) -> Option<(String, String, u16)> {
     Some((scheme, uri.host()?.to_ascii_lowercase(), port))
 }
 
-fn read(reply: &Response<Vec<u8>>) -> Result<Multistatus, Error> {
-    match reply.status().as_u16() {
+fn read(status: u16, body: &str) -> Result<Multistatus, Error> {
+    match status {
         401 | 403 => Err(Error::Unauthorized),
-        200..=299 => {
-            parse_multistatus(&String::from_utf8_lossy(reply.body())).map_err(Error::Unreadable)
-        }
+        200..=299 => body.parse().map_err(Error::Unreadable),
         other => Err(Error::Status(other)),
     }
 }

@@ -3,94 +3,122 @@
 [![crates.io](https://img.shields.io/crates/v/dav-proto.svg)](https://crates.io/crates/dav-proto)
 [![docs.rs](https://img.shields.io/docsrs/dav-proto)](https://docs.rs/dav-proto)
 [![CI](https://github.com/Bardo-DE/dav-proto/actions/workflows/ci.yml/badge.svg)](https://github.com/Bardo-DE/dav-proto/actions/workflows/ci.yml)
-[![MSRV 1.85](https://img.shields.io/badge/MSRV-1.85-blue.svg)](#minimum-supported-rust-version)
+[![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-blue.svg)](#minimum-supported-rust-version)
 [![License](https://img.shields.io/crates/l/dav-proto.svg)](#license)
 
-WebDAV, CalDAV and CardDAV as text, with no I/O.
+WebDAV, CalDAV and CardDAV without the I/O: build requests, read replies, and send them with
+any HTTP client.
 
-Request bodies are built as `String`s, replies are read from `&str`, and a write is a value (a
-method, a path, headers, a body) for whatever HTTP client you have. Nothing here opens a socket,
-reads a clock or starts a runtime.
-
-- **Sans-I/O.** The same code works under `reqwest`, `ureq`, `hyper`, a test double or a recorded
-  file. The tests in this crate run on recorded and RFC example bodies, with no network.
-- **Servers differ; the reader does not care.** Elements are matched by namespace and local name,
-  never by prefix, so `<d:href>`, `<D:href>` and `<href xmlns="DAV:">` are one element. A property
-  carries the status of its `propstat`, so one the server could not return is marked, not lost.
-- **Safe writes.** A `PUT` is conditional by construction: create only (`If-None-Match: *`), or
-  only if the etag is still the one you read (`If-Match`). A write another client got to first
-  comes back as `PreconditionFailed` and overwrites nothing.
-- **No panics on server input**, no `unsafe`; a document type declaration is refused rather than
-  expanded.
-
-## Usage
+This crate never opens a socket. Builders such as `Propfind` or `Put` give you a `Request`
+(method, path, headers, body), and types such as `Multistatus` and `SyncReport` read the reply
+text. That keeps it usable with `reqwest`, `ureq`, `hyper`, or a test double.
 
 ```toml
 [dependencies]
 dav-proto = "0.1"
 ```
 
-Writing a card back, and reading how it went:
+## Quick start
 
-```rust
-use dav_proto::write::{self, ObjectKind};
-use dav_proto::{Condition, Outcome, Written};
+Ask an address book what changed since the last sync, using `reqwest` (with this crate's `http`
+feature):
 
-let request = write::put(
-    "/dav/addressbooks/ada/default/ada.vcf",
-    ObjectKind::Addressbook,
-    "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Lovelace\r\nEND:VCARD\r\n",
-    &Condition::from_etag("\"e1\""),
-);
-assert_eq!(request.method, "PUT");
-assert_eq!(request.header("If-Match"), Some("\"e1\""));
-// Send `request.method`, `request.path`, `request.headers` and `request.body` with your client,
-// then hand the status and the headers back:
-let reply = Written::read(204, [("ETag", "\"e2\"")]);
-assert_eq!(reply.outcome, Outcome::Updated);
-assert_eq!(reply.etag.as_deref(), Some("\"e2\""));
-// A 412 is somebody else's change: read the card again, merge, send again.
-assert_eq!(Written::read(412, [("Date", "now")]).outcome, Outcome::PreconditionFailed);
+```rust,ignore
+use dav_proto::{PropName, SyncCollection, SyncReport};
+
+let request = SyncCollection::new("https://dav.example.com/books/ada/")
+    .token(saved_token)
+    .prop(PropName::GETETAG)
+    .build();
+
+let request = http::Request::try_from(request)?;
+let response = reqwest::blocking::Client::new()
+    .execute(request.try_into()?)?; // add your credentials here
+let report: SyncReport = response.text()?.parse()?;
 ```
 
-Listing what changed since the last sync (RFC 6578):
+The same round trip with no client at all, on a canned reply:
 
 ```rust
-use dav_proto::names::GETETAG;
-use dav_proto::{SyncChange, SyncEnd, SyncLevel, parse_multistatus, parse_sync_collection, sync_collection};
+use dav_proto::{PropName, SyncChange, SyncCollection, SyncEnd, SyncReport};
 
-// The REPORT body to send with `Depth: 0`; an empty token asks for everything.
-let body = sync_collection("", SyncLevel::One, &[GETETAG]);
-assert!(body.contains("<d:sync-level>1</d:sync-level>"));
+// 1. Build the request.
+let request = SyncCollection::new("/books/ada/")
+    .token("tok-1")
+    .prop(PropName::GETETAG)
+    .build();
+assert_eq!(request.method(), "REPORT");
+assert_eq!(request.header("Depth"), Some("0"));
 
-let reply = r#"<d:multistatus xmlns:d="DAV:">
-  <d:response><d:href>/book/a.vcf</d:href>
-    <d:propstat><d:prop><d:getetag>"e1"</d:getetag></d:prop>
-    <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-  <d:response><d:href>/book/b.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>
+// 2. Send `request.method()`, `request.path()`, `request.headers()` and
+//    `request.body()` with your HTTP client. It answers `207` with a body like this:
+let body = r#"<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/books/ada/lovelace.vcf</d:href>
+    <d:propstat>
+      <d:prop><d:getetag>"e2"</d:getetag></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/books/ada/babbage.vcf</d:href>
+    <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:response>
   <d:sync-token>tok-2</d:sync-token>
 </d:multistatus>"#;
-let changes = parse_sync_collection(&parse_multistatus(reply)?);
-assert_eq!(
-    changes.changes,
-    [
-        SyncChange::Changed { href: "/book/a.vcf".into(), etag: "\"e1\"".into() },
-        SyncChange::Removed { href: "/book/b.vcf".into() },
-    ]
-);
-assert_eq!(changes.end, SyncEnd::Complete("tok-2".into()));
+
+// 3. Read the reply.
+let report: SyncReport = body.parse()?;
+for change in &report.changes {
+    match change {
+        SyncChange::Changed { href, etag } => println!("fetch {href} ({etag:?})"),
+        SyncChange::Removed { href } => println!("delete {href}"),
+    }
+}
+assert_eq!(report.end, SyncEnd::Complete("tok-2".into()));
 # Ok::<(), dav_proto::Error>(())
 ```
 
-The query reports take plain structs: `calendar_query` for the events or tasks in a time range
-(optionally expanded), `addressbook_query` for cards by a text match on their properties.
+Two runnable examples, with canned replies and no network:
+`cargo run --example sync_address_book` and `cargo run --example write_a_card`.
+
+## What's in the box
+
+| To do this | Use |
+| --- | --- |
+| Read properties | `Propfind` |
+| List what changed since last time | `SyncCollection`, read with `SyncReport` |
+| Fetch named cards or events | `Multiget` |
+| Search a calendar or address book | `caldav::CalendarQuery`, `carddav::AddressbookQuery` |
+| Create, replace or delete | `Put`, `Delete`, read with `Written` |
+| Make a calendar or address book | `caldav::MakeCalendar`, `carddav::MakeAddressBook` |
+| Read any `207` reply | `Multistatus` |
+| Read calendar or address book properties | `caldav::Props`, `carddav::Props` |
+| Learn why a request was refused | `DavError` |
+| Read a quota | `Quota` |
+| Find an account's calendars and address books | `discover::Walk` (feature `discover`) |
+
+Property names are `PropName` values, with constants for the common ones (`PropName::GETETAG`)
+and the namespaces in `ns`.
+
+## Good to know
+
+- **Servers differ; the reader does not care.** Elements are matched by namespace and local
+  name, never by prefix, so `<d:href>`, `<D:href>` and `<href xmlns="DAV:">` are one element.
+  A property carries the status of its `propstat`, so one the server could not return is
+  marked, not lost.
+- **Safe writes.** A `Put` can be `create_only()` (`If-None-Match: *`) or `if_match(etag)`.
+  When someone got there first the reply is `Outcome::PreconditionFailed` and nothing was
+  overwritten.
+- **No panics on server input**, no `unsafe`. A document type declaration is refused rather
+  than expanded.
 
 ## Features
 
-| Feature    | Default | What it adds                                                                                  |
-| ---------- | ------- | --------------------------------------------------------------------------------------------- |
-| `http`     | no      | The requests as `http::Request<String>` (`http` module) and `Vec<u8>` (`http::bytes`), and the reply read from an `http::Response`. |
-| `discover` | no      | `discover::Walk`: principal, home sets and collections found by a state machine over the requests (implies `http`). |
+| Feature | Default | Adds |
+| --- | --- | --- |
+| `http` | no | `TryFrom<Request>` for `http::Request<String>`, and `Written` and `Outcome` from `http` replies |
+| `discover` | no | the `discover` module (implies `http`) |
 
 Without features the crate depends on `roxmltree` and `thiserror` only.
 
@@ -98,9 +126,9 @@ Without features the crate depends on `roxmltree` and `thiserror` only.
 
 | RFC | What |
 | --- | ---- |
-| [4918](https://www.rfc-editor.org/rfc/rfc4918) WebDAV | `PROPFIND`, `207 Multi-Status`, `DELETE`, `MKCOL`, the `DAV:error` precondition body |
-| [4791](https://www.rfc-editor.org/rfc/rfc4791) CalDAV | `MKCALENDAR`, `calendar-query` (time range, `expand`), `calendar-multiget`, `PUT` of iCalendar, home sets, component sets, preconditions |
-| [6352](https://www.rfc-editor.org/rfc/rfc6352) CardDAV | extended `MKCOL`, `addressbook-query`, `addressbook-multiget`, `PUT` of vCard, home sets, preconditions |
+| [4918](https://www.rfc-editor.org/rfc/rfc4918) WebDAV | `PROPFIND`, `207 Multi-Status`, `DELETE`, `MKCOL`, the `DAV:error` body |
+| [4791](https://www.rfc-editor.org/rfc/rfc4791) CalDAV | `MKCALENDAR`, `calendar-query` (time range, `expand`), `calendar-multiget`, `PUT` of iCalendar, home sets, component sets |
+| [6352](https://www.rfc-editor.org/rfc/rfc6352) CardDAV | extended `MKCOL`, `addressbook-query`, `addressbook-multiget`, `PUT` of vCard, home sets |
 | [5689](https://www.rfc-editor.org/rfc/rfc5689) | extended `MKCOL` |
 | [6578](https://www.rfc-editor.org/rfc/rfc6578) | `sync-collection`, removals, truncation, `valid-sync-token` |
 | [4331](https://www.rfc-editor.org/rfc/rfc4331) | quota properties |
@@ -110,18 +138,16 @@ Without features the crate depends on `roxmltree` and `thiserror` only.
 Also read: Apple's `calendar-color` and the `CalendarServer` `getctag`, which Nextcloud, iCloud,
 Radicale and others serve.
 
-## What is not covered yet
+## Not covered yet
 
-- Scheduling ([RFC 6638](https://www.rfc-editor.org/rfc/rfc6638)): only the `schedule-inbox-URL`
-  and `schedule-outbox-URL` properties and the inbox and outbox resource types are read; there is
-  no free-busy or scheduling request.
+- Scheduling ([RFC 6638](https://www.rfc-editor.org/rfc/rfc6638)): only the inbox and outbox
+  properties and resource types are read.
 - Access control ([RFC 3744](https://www.rfc-editor.org/rfc/rfc3744)).
-- `LOCK` and `UNLOCK`.
-- `free-busy-query` (RFC 4791 section 7.10), `PROPPATCH`, `COPY` and `MOVE`.
+- `LOCK` and `UNLOCK`, `PROPPATCH`, `COPY` and `MOVE`, and `free-busy-query`.
 
 ## Minimum supported Rust version
 
-Rust 1.85 (the 2024 edition), tested in CI. Raising it is a minor release.
+Rust 1.88, tested in CI. Raising it is a minor release.
 
 ## License
 

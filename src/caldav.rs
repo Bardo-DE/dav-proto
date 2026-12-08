@@ -1,23 +1,14 @@
-//! A typed view of one response's `CalDAV` properties, beside [`crate::carddav`].
+//! `CalDAV` (RFC 4791): calendar queries, making calendars, and a typed view of a calendar's
+//! properties.
 //!
-//! It holds what discovery, sync and the calendar reports ask for. Only properties the server
-//! found are read; one from a failed `propstat` is absent rather than empty.
-//!
-//! Two of the properties are not in the `CalDAV` namespaces: Apple's `calendar-color` and the
-//! `CalendarServer` `getctag`. Nextcloud, iCloud, Radicale and others serve them, so they are
-//! read like the standard ones.
+//! Besides the standard `CalDAV` properties, [`Props`] reads Apple's `calendar-color` and the
+//! `CalendarServer` `getctag`, which Nextcloud, iCloud, Radicale and others serve.
 
-use crate::multistatus::Response;
-use crate::names::{
-    CALDAV, CALENDAR_COLOR, CALENDAR_DATA, CALENDAR_DESCRIPTION, CALENDAR_HOME_SET,
-    CURRENT_USER_PRINCIPAL, DAV, DISPLAYNAME, GETCTAG, GETETAG, RESOURCETYPE, SCHEDULE_INBOX_URL,
-    SCHEDULE_OUTBOX_URL, SUPPORTED_CALENDAR_COMPONENT_SET, SYNC_TOKEN, split,
-};
+use crate::xml::{HEAD, XML_TYPE, asked, escape, push_unique};
+use crate::{Depth, ETag, PropName, Request, Resource, Response, ns};
+use std::fmt::{self, Write as _};
 
-/// The `comp` element of a component set (RFC 4791 section 5.2.3), qualified.
-const COMP: &str = "urn:ietf:params:xml:ns:caldav:comp";
-
-/// A kind of iCalendar component a query or a calendar names (RFC 4791 section 9.7).
+/// A kind of iCalendar component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Component {
     /// `VEVENT`.
@@ -32,7 +23,7 @@ pub enum Component {
 }
 
 impl Component {
-    /// The component's name as iCalendar and `CalDAV` write it: `VEVENT`.
+    /// The component's name as iCalendar writes it: `VEVENT`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -43,8 +34,8 @@ impl Component {
         }
     }
 
-    /// The component a name stands for, whatever its case; `None` for one this crate has no
-    /// name for (`VAVAILABILITY`, a server's own).
+    /// The component a name stands for, whatever its case. `None` for a kind this crate has
+    /// no name for, such as `VAVAILABILITY`.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         const ALL: [Component; 4] = [
@@ -58,31 +49,56 @@ impl Component {
     }
 }
 
-/// The `CalDAV` properties of one response, as far as the server gave them.
+impl fmt::Display for Component {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The `CalDAV` properties of one [`Response`], as far as the server returned them.
+///
+/// A property the server did not return is `None` or empty, never a guess.
+///
+/// ```
+/// use dav_proto::{Multistatus, caldav};
+///
+/// let body = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+///   <d:response><d:href>/cal/work/</d:href><d:propstat><d:prop>
+///     <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+///     <d:displayname>Work</d:displayname>
+///   </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+/// </d:multistatus>"#;
+/// let reply: Multistatus = body.parse()?;
+/// let props = caldav::Props::of(&reply.responses()[0]);
+/// assert!(props.is_calendar());
+/// assert_eq!(props.display_name.as_deref(), Some("Work"));
+/// # Ok::<(), dav_proto::Error>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Props {
-    /// The kinds its `resourcetype` names.
+    /// The kinds named in `resourcetype`.
     pub resource: Vec<Resource>,
     /// `current-user-principal`: the principal's href.
     pub current_user_principal: Option<String>,
-    /// `calendar-home-set`: collections whose children are the principal's calendars.
+    /// `calendar-home-set`: the collections that hold the principal's calendars.
     pub calendar_home_set: Vec<String>,
     /// `displayname`.
     pub display_name: Option<String>,
     /// `calendar-description`.
     pub description: Option<String>,
-    /// Apple's `calendar-color`, as the server writes it (`#FF5800FF`, with or without alpha).
+    /// Apple's `calendar-color`, as the server writes it (`#FF5800FF`).
     pub color: Option<String>,
-    /// `getetag`, quotes included: it is compared and sent back in `If-Match`, never read.
-    pub etag: Option<String>,
+    /// `getetag`.
+    pub etag: Option<ETag>,
     /// `getctag`, the `CalendarServer` collection tag.
     pub ctag: Option<String>,
-    /// `sync-token` as a property of the collection.
+    /// `sync-token` of the collection.
     pub sync_token: Option<String>,
-    /// `calendar-data`: the object itself, as iCalendar text.
+    /// `calendar-data`: the object as iCalendar text.
     pub calendar_data: Option<String>,
-    /// The names in `supported-calendar-component-set` (`VEVENT`, `VTODO`, ...), as written:
-    /// empty when the server did not give the property.
+    /// The names in `supported-calendar-component-set` (`VEVENT`, `VTODO`, ...), as written.
+    /// Empty when the server did not give the property.
     pub supported_components: Vec<String>,
     /// `schedule-inbox-URL` (RFC 6638): the principal's scheduling inbox.
     pub schedule_inbox: Option<String>,
@@ -90,58 +106,40 @@ pub struct Props {
     pub schedule_outbox: Option<String>,
 }
 
-/// One kind named in a `resourcetype`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Resource {
-    /// `DAV:collection`.
-    Collection,
-    /// A calendar collection (RFC 4791 section 4.2).
-    Calendar,
-    /// `DAV:principal`.
-    Principal,
-    /// A scheduling inbox (RFC 6638 section 2.2).
-    ScheduleInbox,
-    /// A scheduling outbox (RFC 6638 section 2.1).
-    ScheduleOutbox,
-    /// Anything else, by its local name: an address book, a server's own extension.
-    Other(String),
-}
-
 impl Props {
-    /// The properties `response` carries with a 2xx status.
+    /// The properties `response` returned with a 2xx status.
     #[must_use]
     pub fn of(response: &Response) -> Self {
-        let found = |name: &str| response.found(name).map(str::to_owned);
+        let text = |name: &PropName| response.value(name).map(str::to_owned);
+        let href = |name: &PropName| response.first_href(name).map(str::to_owned);
         Props {
-            resource: response
-                .found(RESOURCETYPE)
-                .map(|v| v.split_whitespace().map(resource).collect())
-                .unwrap_or_default(),
-            current_user_principal: response
-                .found_hrefs(CURRENT_USER_PRINCIPAL)
+            resource: response.resources(),
+            current_user_principal: href(&PropName::CURRENT_USER_PRINCIPAL),
+            calendar_home_set: response
+                .hrefs(&PropName::CALENDAR_HOME_SET)
                 .into_iter()
-                .next(),
-            calendar_home_set: response.found_hrefs(CALENDAR_HOME_SET),
-            display_name: found(DISPLAYNAME),
-            description: found(CALENDAR_DESCRIPTION),
-            color: found(CALENDAR_COLOR),
-            etag: found(GETETAG),
-            ctag: found(GETCTAG),
-            sync_token: found(SYNC_TOKEN),
-            calendar_data: found(CALENDAR_DATA),
+                .map(str::to_owned)
+                .collect(),
+            display_name: text(&PropName::DISPLAYNAME),
+            description: text(&PropName::CALENDAR_DESCRIPTION),
+            color: text(&PropName::CALENDAR_COLOR),
+            etag: response.value(&PropName::GETETAG).map(ETag::from),
+            ctag: text(&PropName::GETCTAG),
+            sync_token: text(&PropName::SYNC_TOKEN),
+            calendar_data: text(&PropName::CALENDAR_DATA),
             supported_components: response
-                .found_prop(SUPPORTED_CALENDAR_COMPONENT_SET)
+                .found_prop(&PropName::SUPPORTED_CALENDAR_COMPONENT_SET)
                 .map(|prop| {
                     prop.children
                         .iter()
-                        .filter(|child| child.name == COMP)
+                        .filter(|child| child.name.is(ns::CALDAV, "comp"))
                         .filter_map(|child| child.attribute("name"))
                         .map(str::to_owned)
                         .collect()
                 })
                 .unwrap_or_default(),
-            schedule_inbox: response.found_hrefs(SCHEDULE_INBOX_URL).into_iter().next(),
-            schedule_outbox: response.found_hrefs(SCHEDULE_OUTBOX_URL).into_iter().next(),
+            schedule_inbox: href(&PropName::SCHEDULE_INBOX_URL),
+            schedule_outbox: href(&PropName::SCHEDULE_OUTBOX_URL),
         }
     }
 
@@ -152,7 +150,7 @@ impl Props {
     }
 
     /// Whether the calendar takes `component`. A server that did not name its set takes every
-    /// kind (RFC 4791 section 5.2.3), so an empty [`Props::supported_components`] says yes.
+    /// kind (RFC 4791 section 5.2.3), so an empty set says yes.
     #[must_use]
     pub fn supports(&self, component: Component) -> bool {
         self.supported_components.is_empty()
@@ -169,25 +167,418 @@ impl From<&Response> for Props {
     }
 }
 
-fn resource(qualified: &str) -> Resource {
-    match split(qualified) {
-        (DAV, "collection") => Resource::Collection,
-        (DAV, "principal") => Resource::Principal,
-        (CALDAV, "calendar") => Resource::Calendar,
-        (CALDAV, "schedule-inbox") => Resource::ScheduleInbox,
-        (CALDAV, "schedule-outbox") => Resource::ScheduleOutbox,
-        (_, local) => Resource::Other(local.to_owned()),
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum Data {
+    Omit,
+    #[default]
+    Full,
+    Expanded {
+        start: String,
+        end: String,
+    },
+}
+
+/// Builds a `calendar-query` `REPORT` (RFC 4791 section 7.8), which asks the server for the
+/// objects of one component kind, optionally those in a time range.
+///
+/// Each match comes back with its `getetag` and its `calendar-data`. Dates are iCalendar UTC
+/// text such as `20260105T000000Z`; this crate has no clock and does not check them.
+///
+/// ```
+/// use dav_proto::caldav::CalendarQuery;
+///
+/// let request = CalendarQuery::new("/dav/cal/work/")
+///     .events()
+///     .between("20260101T000000Z", "20260201T000000Z")
+///     .build();
+/// assert_eq!(request.method(), "REPORT");
+/// assert!(request.body().contains(r#"<c:time-range start="20260101T000000Z""#));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct CalendarQuery {
+    path: String,
+    component: Component,
+    start: Option<String>,
+    end: Option<String>,
+    data: Data,
+    props: Vec<PropName>,
+}
+
+impl CalendarQuery {
+    /// A query of the calendar at `path`, for events.
+    pub fn new(path: impl Into<String>) -> Self {
+        CalendarQuery {
+            path: path.into(),
+            component: Component::Event,
+            start: None,
+            end: None,
+            data: Data::Full,
+            props: Vec::new(),
+        }
+    }
+
+    /// Matches objects holding this kind of component.
+    pub fn component(mut self, component: Component) -> Self {
+        self.component = component;
+        self
+    }
+
+    /// Matches events. This is the default.
+    pub fn events(self) -> Self {
+        self.component(Component::Event)
+    }
+
+    /// Matches to-dos.
+    pub fn todos(self) -> Self {
+        self.component(Component::Todo)
+    }
+
+    /// Matches components that overlap the time from `start` up to `end`. A recurring
+    /// component matches when any of its instances does.
+    pub fn between(self, start: impl Into<String>, end: impl Into<String>) -> Self {
+        self.after(start).before(end)
+    }
+
+    /// Matches components that end after `start`, with no upper limit.
+    pub fn after(mut self, start: impl Into<String>) -> Self {
+        self.start = Some(start.into());
+        self
+    }
+
+    /// Matches components that start before `end`, with no lower limit.
+    pub fn before(mut self, end: impl Into<String>) -> Self {
+        self.end = Some(end.into());
+        self
+    }
+
+    /// Returns each recurring component as one component per instance between `start` and
+    /// `end`, with no `RRULE` (RFC 4791 section 9.6.5).
+    pub fn expand(mut self, start: impl Into<String>, end: impl Into<String>) -> Self {
+        self.data = Data::Expanded {
+            start: start.into(),
+            end: end.into(),
+        };
+        self
+    }
+
+    /// Returns the etags alone, without `calendar-data`.
+    pub fn without_data(mut self) -> Self {
+        self.data = Data::Omit;
+        self
+    }
+
+    /// Asks for one more property of each match.
+    pub fn prop(mut self, name: PropName) -> Self {
+        push_unique(&mut self.props, name);
+        self
+    }
+
+    /// Builds the request.
+    pub fn build(self) -> Request {
+        let mut wanted = vec![PropName::GETETAG];
+        for name in self.props {
+            if name != PropName::CALENDAR_DATA {
+                push_unique(&mut wanted, name);
+            }
+        }
+        let mut props = asked(&wanted);
+        match &self.data {
+            Data::Omit => {}
+            Data::Full => props.push_str("<c:calendar-data/>"),
+            Data::Expanded { start, end } => {
+                let _ = write!(
+                    props,
+                    r#"<c:calendar-data><c:expand start="{}" end="{}"/></c:calendar-data>"#,
+                    escape(start),
+                    escape(end)
+                );
+            }
+        }
+        let name = self.component.as_str();
+        let filter = if self.start.is_some() || self.end.is_some() {
+            let mut range = String::from("<c:time-range");
+            for (attribute, value) in [("start", &self.start), ("end", &self.end)] {
+                if let Some(value) = value {
+                    let _ = write!(range, r#" {attribute}="{}""#, escape(value));
+                }
+            }
+            range.push_str("/>");
+            format!(r#"<c:comp-filter name="{name}">{range}</c:comp-filter>"#)
+        } else {
+            format!(r#"<c:comp-filter name="{name}"/>"#)
+        };
+        let body = format!(
+            r#"{HEAD}<c:calendar-query xmlns:d="{}" xmlns:c="{}"><d:prop>{props}</d:prop><c:filter><c:comp-filter name="VCALENDAR">{filter}</c:comp-filter></c:filter></c:calendar-query>"#,
+            ns::DAV,
+            ns::CALDAV
+        );
+        Request::xml("REPORT", self.path, Some(Depth::One), body)
+    }
+}
+
+impl From<CalendarQuery> for Request {
+    fn from(builder: CalendarQuery) -> Self {
+        builder.build()
+    }
+}
+
+/// Builds a `MKCALENDAR` request (RFC 4791 section 5.3.1), which makes a calendar.
+///
+/// ```
+/// use dav_proto::caldav::{Component, MakeCalendar};
+///
+/// let request = MakeCalendar::new("/dav/cal/tasks/")
+///     .display_name("Tasks")
+///     .component(Component::Todo)
+///     .build();
+/// assert_eq!(request.method(), "MKCALENDAR");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct MakeCalendar {
+    path: String,
+    display_name: Option<String>,
+    description: Option<String>,
+    components: Vec<Component>,
+}
+
+impl MakeCalendar {
+    /// A new calendar at `path`.
+    pub fn new(path: impl Into<String>) -> Self {
+        MakeCalendar {
+            path: path.into(),
+            display_name: None,
+            description: None,
+            components: Vec::new(),
+        }
+    }
+
+    /// Sets the name shown to the user.
+    pub fn display_name(mut self, name: impl Into<String>) -> Self {
+        self.display_name = Some(name.into());
+        self
+    }
+
+    /// Sets the description.
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Lets the calendar take this kind of component. With none named, the server decides
+    /// and usually takes every kind.
+    pub fn component(mut self, component: Component) -> Self {
+        if !self.components.contains(&component) {
+            self.components.push(component);
+        }
+        self
+    }
+
+    /// Builds the request.
+    pub fn build(self) -> Request {
+        let mut props = String::new();
+        element(&mut props, "d:displayname", self.display_name.as_deref());
+        element(
+            &mut props,
+            "c:calendar-description",
+            self.description.as_deref(),
+        );
+        if !self.components.is_empty() {
+            props.push_str("<c:supported-calendar-component-set>");
+            for component in &self.components {
+                let _ = write!(props, r#"<c:comp name="{}"/>"#, component.as_str());
+            }
+            props.push_str("</c:supported-calendar-component-set>");
+        }
+        let body = format!(
+            r#"{HEAD}<c:mkcalendar xmlns:d="{}" xmlns:c="{}"><d:set><d:prop>{props}</d:prop></d:set></c:mkcalendar>"#,
+            ns::DAV,
+            ns::CALDAV
+        );
+        Request::new("MKCALENDAR", self.path)
+            .with_header("Content-Type", XML_TYPE)
+            .with_body(body)
+    }
+}
+
+impl From<MakeCalendar> for Request {
+    fn from(builder: MakeCalendar) -> Self {
+        builder.build()
+    }
+}
+
+/// `<tag>text</tag>` appended to `out`, when there is a text.
+fn element(out: &mut String, tag: &str, text: Option<&str>) {
+    if let Some(text) = text {
+        let _ = write!(out, "<{tag}>{}</{tag}>", escape(text));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse_multistatus;
+    use crate::Multistatus;
+
+    fn well_formed(xml: &str) -> roxmltree::Document<'_> {
+        roxmltree::Document::parse(xml).unwrap_or_else(|e| panic!("{e}: {xml}"))
+    }
+
+    fn attr<'a>(
+        doc: &'a roxmltree::Document<'_>,
+        namespace: &str,
+        name: &str,
+        attribute: &str,
+    ) -> Option<&'a str> {
+        doc.descendants()
+            .find(|n| n.has_tag_name((namespace, name)))
+            .and_then(|n| n.attribute(attribute))
+    }
+
+    fn props_of(xml: &str) -> Props {
+        Props::of(&xml.parse::<Multistatus>().unwrap().responses()[0])
+    }
+
+    #[test]
+    fn a_calendar_query_filters_events_by_time_range() {
+        // RFC 4791 section 7.8.1.
+        let request = CalendarQuery::new("/cal/")
+            .events()
+            .between("20060104T000000Z", "20060105T000000Z")
+            .build();
+        assert_eq!(request.header("Depth"), Some("1"));
+        let doc = well_formed(request.body());
+        assert!(
+            doc.root_element()
+                .has_tag_name((ns::CALDAV, "calendar-query"))
+        );
+        let comps: Vec<&str> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((ns::CALDAV, "comp-filter")))
+            .filter_map(|n| n.attribute("name"))
+            .collect();
+        assert_eq!(comps, ["VCALENDAR", "VEVENT"]);
+        assert_eq!(
+            attr(&doc, ns::CALDAV, "time-range", "start"),
+            Some("20060104T000000Z")
+        );
+        assert_eq!(
+            attr(&doc, ns::CALDAV, "time-range", "end"),
+            Some("20060105T000000Z")
+        );
+        let asked: Vec<(Option<&str>, &str)> = doc
+            .descendants()
+            .filter(|n| {
+                n.parent()
+                    .is_some_and(|p| p.has_tag_name((ns::DAV, "prop")))
+            })
+            .map(|n| (n.tag_name().namespace(), n.tag_name().name()))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                (Some(ns::DAV), "getetag"),
+                (Some(ns::CALDAV), "calendar-data")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_todo_query_with_one_end_open_and_expansion() {
+        let request = CalendarQuery::new("/cal/")
+            .todos()
+            .after("20060103T000000Z")
+            .expand("20060103T000000Z", "20060105T000000Z")
+            // Named here as well as asked by default: it is asked for once, with its expansion.
+            .prop(PropName::CALENDAR_DATA)
+            .build();
+        let doc = well_formed(request.body());
+        assert!(
+            doc.descendants()
+                .any(|n| n.has_tag_name((ns::CALDAV, "comp-filter"))
+                    && n.attribute("name") == Some("VTODO"))
+        );
+        assert_eq!(
+            attr(&doc, ns::CALDAV, "time-range", "start"),
+            Some("20060103T000000Z")
+        );
+        assert_eq!(attr(&doc, ns::CALDAV, "time-range", "end"), None);
+        assert_eq!(
+            attr(&doc, ns::CALDAV, "expand", "end"),
+            Some("20060105T000000Z")
+        );
+        let data = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((ns::CALDAV, "calendar-data")))
+            .count();
+        assert_eq!(data, 1);
+    }
+
+    #[test]
+    fn a_calendar_query_without_a_range_or_data() {
+        let request = CalendarQuery::new("/cal/").without_data().build();
+        let doc = well_formed(request.body());
+        assert!(
+            !doc.descendants()
+                .any(|n| n.has_tag_name((ns::CALDAV, "time-range")))
+        );
+        assert!(
+            !doc.descendants()
+                .any(|n| n.has_tag_name((ns::CALDAV, "calendar-data")))
+        );
+        assert!(
+            doc.descendants()
+                .any(|n| n.has_tag_name((ns::DAV, "getetag")))
+        );
+    }
+
+    #[test]
+    fn dates_are_escaped_into_attributes() {
+        let request = CalendarQuery::new("/cal/").after("a\"b<c'd").build();
+        assert_eq!(
+            attr(
+                &well_formed(request.body()),
+                ns::CALDAV,
+                "time-range",
+                "start"
+            ),
+            Some("a\"b<c'd")
+        );
+    }
+
+    #[test]
+    fn a_mkcalendar_sets_its_name_and_components() {
+        let request = MakeCalendar::new("/home/lisa/calendars/events/")
+            .display_name("Lisa's Events")
+            .description("Calendar restricted to events.")
+            .component(Component::Event)
+            .component(Component::Todo)
+            .component(Component::Todo)
+            .build();
+        assert_eq!(request.method(), "MKCALENDAR");
+        assert_eq!(request.header("Content-Type"), Some(XML_TYPE));
+        let doc = well_formed(request.body());
+        assert!(doc.root_element().has_tag_name((ns::CALDAV, "mkcalendar")));
+        let comps: Vec<&str> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((ns::CALDAV, "comp")))
+            .filter_map(|n| n.attribute("name"))
+            .collect();
+        assert_eq!(comps, ["VEVENT", "VTODO"]);
+        let name = doc
+            .descendants()
+            .find(|n| n.has_tag_name((ns::DAV, "displayname")))
+            .and_then(|n| n.text());
+        assert_eq!(name, Some("Lisa's Events"));
+        let open = MakeCalendar::new("/c/").build();
+        assert!(!open.body().contains("supported-calendar-component-set"));
+        well_formed(open.body());
+    }
 
     #[test]
     fn a_calendar_collection_is_read_with_its_extension_properties() {
-        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"
+        let props = props_of(
+            r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"
             xmlns:cs="http://calendarserver.org/ns/" xmlns:ic="http://apple.com/ns/ical/">
           <d:response><d:href>/cal/work/</d:href>
           <d:propstat><d:prop>
@@ -198,8 +589,8 @@ mod tests {
             <cs:getctag>ctag-7</cs:getctag>
             <d:sync-token>s-1</d:sync-token>
             <c:supported-calendar-component-set><c:comp name="VEVENT"/><c:comp name="VTODO"/></c:supported-calendar-component-set>
-          </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
-        let props = Props::from(&parse_multistatus(xml).unwrap().responses[0]);
+          </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+        );
         assert!(props.is_calendar());
         assert_eq!(props.resource, [Resource::Collection, Resource::Calendar]);
         assert_eq!(props.display_name.as_deref(), Some("Work"));
@@ -214,15 +605,16 @@ mod tests {
 
     #[test]
     fn a_principal_names_its_homes_and_scheduling_urls() {
-        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+        let props = props_of(
+            r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
           <d:response><d:href>/p/me/</d:href>
           <d:propstat><d:prop>
             <d:current-user-principal><d:href>/p/me/</d:href></d:current-user-principal>
             <c:calendar-home-set><d:href>/cal/me/</d:href><d:href>/cal/shared/</d:href></c:calendar-home-set>
             <c:schedule-inbox-URL><d:href>/cal/me/inbox/</d:href></c:schedule-inbox-URL>
             <c:schedule-outbox-URL><d:href>/cal/me/outbox/</d:href></c:schedule-outbox-URL>
-          </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
-        let props = Props::of(&parse_multistatus(xml).unwrap().responses[0]);
+          </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+        );
         assert_eq!(props.current_user_principal.as_deref(), Some("/p/me/"));
         assert_eq!(props.calendar_home_set, ["/cal/me/", "/cal/shared/"]);
         assert_eq!(props.schedule_inbox.as_deref(), Some("/cal/me/inbox/"));
@@ -234,30 +626,13 @@ mod tests {
 
     #[test]
     fn a_property_from_a_failed_propstat_is_absent() {
-        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+        let props = props_of(
+            r#"<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
           <d:response><d:href>/cal/work/</d:href>
           <d:propstat><d:prop><cs:getctag/></d:prop>
-            <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"#;
-        let props = Props::of(&parse_multistatus(xml).unwrap().responses[0]);
-        assert_eq!(props.ctag, None);
-    }
-
-    #[test]
-    fn schedule_resource_types_are_named() {
-        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
-          <d:response><d:href>/cal/me/inbox/</d:href>
-          <d:propstat><d:prop><d:resourcetype><d:collection/><c:schedule-inbox/><x:y xmlns:x="urn:x"/></d:resourcetype></d:prop>
-            <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
-        let props = Props::of(&parse_multistatus(xml).unwrap().responses[0]);
-        assert_eq!(
-            props.resource,
-            [
-                Resource::Collection,
-                Resource::ScheduleInbox,
-                Resource::Other("y".into())
-            ]
+            <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"#,
         );
-        assert!(!props.is_calendar());
+        assert_eq!(props.ctag, None);
     }
 
     #[test]

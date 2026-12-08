@@ -1,86 +1,140 @@
-//! `WebDAV` (RFC 4918), `CalDAV` (RFC 4791) and `CardDAV` (RFC 6352) as text, with no IO. Request
-//! bodies are built as `String`s and replies are read from `&str`, so the caller sends them with
-//! whatever HTTP client it has, and recorded bodies drive every test.
+//! WebDAV, CalDAV and CardDAV without the I/O: build requests, read replies, and send them
+//! with any HTTP client.
 //!
-//! - [`parse_multistatus`] reads a `207 Multi-Status` body into [`Response`]s, each property
-//!   with the status of its `propstat` ([`PropStatus`]), so a property the server could not
-//!   return is marked rather than lost.
-//! - [`parse_sync_collection`] reads an RFC 6578 `sync-collection` reply: a 404 response is a
-//!   removal, and a 507 response means the server cut the report short, which is
-//!   [`SyncEnd::Truncated`] with the token to continue from. [`token_expired`] reads the
-//!   `valid-sync-token` precondition of a failed report ([`parse_error`] does so for any).
-//! - [`propfind`], [`sync_collection`] and [`multiget`] build the request bodies; the `Depth`
-//!   header and the method are the caller's ([`Depth::as_str`]).
-//! - [`calendar_query`] and [`addressbook_query`] build the query reports: a calendar's
-//!   components by kind and time range (optionally expanded), an address book's cards by a
-//!   text match on their properties.
-//! - [`carddav::Props`] and [`caldav::Props`] are typed views of one response's `CardDAV` and
-//!   `CalDAV` properties, the latter with Apple's `calendar-color` and `CalendarServer`'s
-//!   `getctag`.
-//! - The [`write`] module builds the writes, as a [`write::Write`] to send: `PUT` of an object
-//!   under a [`Condition`] (create only, or only if its etag is still current), `DELETE`,
-//!   extended `MKCOL` for an address book and `MKCALENDAR`. [`Written::read`] turns the
-//!   status and `ETag` of the reply into an [`Outcome`], and [`parse_error`] reads the
-//!   `DAV:error` body of a refusal into the [`Violation`]s it names.
-//! - [`quota()`] reads RFC 4331 quota from a multistatus.
-//! - With the `http` feature, the `http` module builds the same requests as
-//!   `http::Request<String>`, and `http::bytes` as `http::Request<Vec<u8>>`.
-//! - With the `discover` feature, [`discover::Walk`] is the discovery walk (principal, home
-//!   sets, collections) as a state machine: it yields a request, takes the reply, and ends with
-//!   what it found.
+//! This crate never opens a socket. Builders such as [`Propfind`] or [`Put`] give you a
+//! [`Request`] (method, path, headers, body), and types such as [`Multistatus`] and
+//! [`SyncReport`] read the reply text. That keeps it usable with `reqwest`, `ureq`, `hyper`,
+//! or a test double.
 //!
-//! Property names are namespace-qualified strings (`DAV:getetag`,
-//! `urn:ietf:params:xml:ns:carddav:addressbook-home-set`); [`names`] holds the common ones.
+//! # Quick start
+//!
+//! Ask an address book what changed since the last sync, using `reqwest` (with this crate's
+//! `http` feature):
+//!
+//! ```ignore
+//! use dav_proto::{PropName, SyncCollection, SyncReport};
+//!
+//! let request = SyncCollection::new("https://dav.example.com/books/ada/")
+//!     .token(saved_token)
+//!     .prop(PropName::GETETAG)
+//!     .build();
+//!
+//! let request = http::Request::try_from(request)?;
+//! let response = reqwest::blocking::Client::new()
+//!     .execute(request.try_into()?)?; // add your credentials here
+//! let report: SyncReport = response.text()?.parse()?;
+//! ```
+//!
+//! The same round trip with no client at all, on a canned reply:
 //!
 //! ```
-//! use dav_proto::{SyncChange, SyncEnd, parse_multistatus, parse_sync_collection};
+//! use dav_proto::{PropName, SyncChange, SyncCollection, SyncEnd, SyncReport};
 //!
+//! // 1. Build the request.
+//! let request = SyncCollection::new("/books/ada/")
+//!     .token("tok-1")
+//!     .prop(PropName::GETETAG)
+//!     .build();
+//! assert_eq!(request.method(), "REPORT");
+//! assert_eq!(request.header("Depth"), Some("0"));
+//!
+//! // 2. Send `request.method()`, `request.path()`, `request.headers()` and
+//! //    `request.body()` with your HTTP client. It answers `207` with a body like this:
 //! let body = r#"<d:multistatus xmlns:d="DAV:">
-//!   <d:response><d:href>/book/a.vcf</d:href>
-//!     <d:propstat><d:prop><d:getetag>"e1"</d:getetag></d:prop>
-//!     <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-//!   <d:response><d:href>/book/</d:href>
-//!     <d:status>HTTP/1.1 507 Insufficient Storage</d:status></d:response>
+//!   <d:response>
+//!     <d:href>/books/ada/lovelace.vcf</d:href>
+//!     <d:propstat>
+//!       <d:prop><d:getetag>"e2"</d:getetag></d:prop>
+//!       <d:status>HTTP/1.1 200 OK</d:status>
+//!     </d:propstat>
+//!   </d:response>
+//!   <d:response>
+//!     <d:href>/books/ada/babbage.vcf</d:href>
+//!     <d:status>HTTP/1.1 404 Not Found</d:status>
+//!   </d:response>
 //!   <d:sync-token>tok-2</d:sync-token>
 //! </d:multistatus>"#;
-//! let reply = parse_sync_collection(&parse_multistatus(body)?);
-//! assert_eq!(
-//!     reply.changes,
-//!     [SyncChange::Changed { href: "/book/a.vcf".into(), etag: "\"e1\"".into() }]
-//! );
-//! // Cut short: ask again from this token now for the rest.
-//! assert_eq!(reply.end, SyncEnd::Truncated("tok-2".into()));
+//!
+//! // 3. Read the reply.
+//! let report: SyncReport = body.parse()?;
+//! for change in &report.changes {
+//!     match change {
+//!         SyncChange::Changed { href, etag } => println!("fetch {href} ({etag:?})"),
+//!         SyncChange::Removed { href } => println!("delete {href}"),
+//!     }
+//! }
+//! assert_eq!(report.end, SyncEnd::Complete("tok-2".into()));
 //! # Ok::<(), dav_proto::Error>(())
 //! ```
+//!
+//! # What's in the box
+//!
+//! | To do this | Use |
+//! | --- | --- |
+//! | Read properties | [`Propfind`] |
+//! | List what changed since last time | [`SyncCollection`], read with [`SyncReport`] |
+//! | Fetch named cards or events | [`Multiget`] |
+//! | Search a calendar or address book | [`caldav::CalendarQuery`], [`carddav::AddressbookQuery`] |
+//! | Create, replace or delete | [`Put`], [`Delete`], read with [`Written`] |
+//! | Make a calendar or address book | [`caldav::MakeCalendar`], [`carddav::MakeAddressBook`] |
+//! | Read any `207` reply | [`Multistatus`] |
+//! | Read calendar or address book properties | [`caldav::Props`], [`carddav::Props`] |
+//! | Learn why a request was refused | [`DavError`] |
+//! | Read a quota | [`Quota`] |
+//! | Find an account's calendars and address books | `discover::Walk` (feature `discover`) |
+//!
+//! Property names are [`PropName`] values, with constants for the common ones
+//! ([`PropName::GETETAG`]) and the namespaces in [`ns`].
+//!
+//! # Safe writes
+//!
+//! A [`Put`] can say what it expects: [`create_only`](Put::create_only) never replaces
+//! another client's resource, and [`if_match`](Put::if_match) replaces only the version you
+//! read. When someone got there first, the reply is [`Outcome::PreconditionFailed`] and nothing
+//! was overwritten.
+//!
+//! # Features
+//!
+//! | Feature | Default | Adds |
+//! | --- | --- | --- |
+//! | `http` | no | `TryFrom<Request>` for `http::Request<String>`, and `Written` and `Outcome` from `http` replies |
+//! | `discover` | no | the `discover` module (implies `http`) |
+//!
+//! # Minimum supported Rust version
+//!
+//! Rust 1.88. Raising it is a minor release.
+//!
+//! # License
+//!
+//! Licensed under either of Apache License 2.0 or MIT, at your option.
 
 #![warn(missing_docs)]
 
-mod body;
 pub mod caldav;
 pub mod carddav;
+mod dav_error;
 #[cfg(feature = "discover")]
 pub mod discover;
 mod error;
+mod etag;
 #[cfg(feature = "http")]
-pub mod http;
+mod interop;
 mod multistatus;
-pub mod names;
-mod precondition;
-mod query;
+mod name;
 mod quota;
+mod reply;
+mod request;
+mod resource;
 mod sync;
-pub mod write;
+mod xml;
 
-pub use body::{Depth, Multiget, SyncLevel, escape, multiget, propfind, sync_collection};
+pub use dav_error::{DavError, Violation};
 pub use error::Error;
-pub use multistatus::{
-    Element, Multistatus, Prop, PropStatus, Response, parse_multistatus, parse_status_line,
-};
-pub use precondition::{Violation, parse_error};
-pub use query::{
-    AddressData, AddressbookQuery, CalendarData, CalendarQuery, Collation, Expand, FilterTest,
-    MatchType, PropFilter, TextMatch, TimeRange, addressbook_query, calendar_query,
-};
-pub use quota::{Quota, quota};
-pub use sync::{SyncChange, SyncEnd, SyncReply, parse_sync_collection, token_expired};
-pub use write::{Condition, Outcome, Written};
+pub use etag::ETag;
+pub use multistatus::{Element, Multistatus, Prop, PropStatus, Response};
+pub use name::{PropName, ns};
+pub use quota::Quota;
+pub use reply::{Outcome, Written};
+pub use request::{Delete, Depth, Multiget, Propfind, Put, Request, SyncCollection, SyncLevel};
+pub use resource::Resource;
+pub use sync::{SyncChange, SyncEnd, SyncReport};

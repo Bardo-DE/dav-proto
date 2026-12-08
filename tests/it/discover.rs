@@ -1,20 +1,11 @@
 //! The discovery readers over recorded bodies, and the walk over scripted replies.
 
+use crate::fixture;
 use dav_proto::carddav::Props;
 use dav_proto::discover::{
-    Error, Home, Next, Reach, Scope, Walk, collections, current_user_principal, home_set,
+    Error, Found, Home, Reach, Scope, Uri, Walk, collections, current_user_principal, home_set,
 };
-use dav_proto::parse_multistatus;
-use http::{Request, Response, Uri};
-
-fn text(name: &str) -> String {
-    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
-}
-
-fn fixture(name: &str) -> dav_proto::Multistatus {
-    parse_multistatus(&text(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
-}
+use dav_proto::{Multistatus, Request};
 
 #[test]
 fn nextcloud_discovery() {
@@ -73,7 +64,7 @@ const HOME_SETS: &str = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:param
 
 #[test]
 fn an_href_with_a_space_in_it_is_one_href_not_two() {
-    let status = parse_multistatus(HOME_SETS).unwrap();
+    let status: Multistatus = HOME_SETS.parse().unwrap();
     assert_eq!(
         current_user_principal(&status).as_deref(),
         Some("/principals/ada lovelace/")
@@ -83,7 +74,7 @@ fn an_href_with_a_space_in_it_is_one_href_not_two() {
         ["/cal/ada lovelace/", "/cal/shared/"]
     );
     assert_eq!(home_set(&status, Home::Addressbook), ["/books/my books/"]);
-    let props = Props::of(&status.responses[0]);
+    let props = Props::of(&status.responses()[0]);
     assert_eq!(
         props.current_user_principal.as_deref(),
         Some("/principals/ada lovelace/")
@@ -103,13 +94,6 @@ fn response(href: &str, props: &str) -> String {
     )
 }
 
-fn reply(status: u16, body: &str) -> Response<Vec<u8>> {
-    Response::builder()
-        .status(status)
-        .body(body.as_bytes().to_vec())
-        .unwrap()
-}
-
 /// Runs a walk against `answers` (path, status, body), returning what it found (or why it
 /// stopped) and the requests it asked.
 fn run(
@@ -118,26 +102,21 @@ fn run(
     wants: &[Home],
     scope: Scope,
     answers: &[(&str, u16, String)],
-) -> (
-    Result<dav_proto::discover::Found, Error>,
-    Vec<Request<Vec<u8>>>,
-) {
-    let (mut walk, mut request) =
-        Walk::start(endpoint.parse::<Uri>().unwrap(), reach, wants, scope);
+) -> (Result<Found, Error>, Vec<Request>) {
+    let mut walk = Walk::new(endpoint.parse::<Uri>().unwrap(), reach, wants).scope(scope);
     let mut asked = Vec::new();
-    loop {
-        let path = request.uri().to_string();
+    while let Some(request) = walk.next_request() {
+        let path = request.path().to_owned();
         let answer = answers
             .iter()
             .find(|(p, _, _)| path.ends_with(p))
             .unwrap_or_else(|| panic!("nothing scripted for {path}"));
         asked.push(request);
-        match walk.advance(&reply(answer.1, &answer.2)) {
-            Ok(Next::Ask(next)) => request = next,
-            Ok(Next::Done(found)) => return (Ok(found), asked),
-            Err(error) => return (Err(error), asked),
+        if let Err(error) = walk.receive(answer.1, &answer.2) {
+            return (Err(error), asked);
         }
     }
+    (Ok(walk.finish()), asked)
 }
 
 fn principal_body() -> String {
@@ -185,12 +164,12 @@ fn the_walk_goes_endpoint_principal_homes() {
     assert_eq!(asked.len(), 2);
     for request in &asked {
         assert_eq!(request.method(), "PROPFIND");
-        assert_eq!(request.headers()["depth"], "0");
+        assert_eq!(request.header("depth"), Some("0"));
     }
     // The first asks for the principal and both home sets; the second only for the homes.
-    let first = String::from_utf8(asked[0].body().clone()).unwrap();
+    let first = asked[0].body();
     assert!(first.contains("current-user-principal") && first.contains("calendar-home-set"));
-    let second = String::from_utf8(asked[1].body().clone()).unwrap();
+    let second = asked[1].body();
     assert!(!second.contains("current-user-principal") && second.contains("addressbook-home-set"));
 }
 
@@ -205,7 +184,7 @@ fn a_walk_to_the_principal_asks_once() {
     );
     assert_eq!(found.unwrap().principal.unwrap().path(), "/dav/p/a/");
     assert_eq!(asked.len(), 1);
-    let body = String::from_utf8(asked[0].body().clone()).unwrap();
+    let body = asked[0].body();
     assert!(!body.contains("home-set"), "{body}");
 }
 
@@ -328,20 +307,16 @@ fn a_refusal_a_status_and_a_body_that_is_not_a_multistatus_are_told_apart() {
 
 #[test]
 fn the_principal_stays_known_when_a_later_reply_fails() {
-    let (mut walk, _) = Walk::start(
+    let mut walk = Walk::new(
         "http://dav.example.test/dav/".parse().unwrap(),
         Reach::Homes,
         &[Home::Calendar],
-        Scope::SameOrigin,
     );
-    assert!(matches!(
-        walk.advance(&reply(207, &principal_body())),
-        Ok(Next::Ask(_))
-    ));
-    assert_eq!(
-        walk.advance(&reply(500, "")).unwrap_err(),
-        Error::Status(500)
-    );
+    assert!(walk.next_request().is_some());
+    walk.receive(207, &principal_body()).unwrap();
+    assert!(walk.next_request().is_some());
+    assert_eq!(walk.receive(500, "").unwrap_err(), Error::Status(500));
+    assert!(walk.next_request().is_none());
     assert_eq!(walk.principal().unwrap().path(), "/dav/p/a/");
 }
 
@@ -385,7 +360,7 @@ fn an_href_to_another_origin_is_followed_only_where_the_scope_allows() {
         found.unwrap().homes_of(Home::Calendar),
         ["https://other.example.test/cal/a/".parse::<Uri>().unwrap()]
     );
-    assert_eq!(asked[1].uri().host(), Some("other.example.test"));
+    assert!(asked[1].path().starts_with("https://other.example.test/"));
 }
 
 #[test]

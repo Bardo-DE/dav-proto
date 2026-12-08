@@ -88,10 +88,7 @@ fn a_multistatus_reads_through_each_standard_trait() {
         from_str.get("/b").map(dav_proto::Response::href),
         Some("/b")
     );
-    let owned: Vec<String> = from_str
-        .into_iter()
-        .map(|r| r.href().to_owned())
-        .collect();
+    let owned: Vec<String> = from_str.into_iter().map(|r| r.href().to_owned()).collect();
     assert_eq!(owned, ["/a", "/b"]);
 }
 

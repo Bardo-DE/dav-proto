@@ -1,10 +1,11 @@
 //! The crate's integration tests: one executable, one module per topic.
 
 mod api;
-#[cfg(feature = "discover")]
-mod discover;
+#[cfg(feature = "discovery")]
+mod discovery;
 mod fixtures;
 mod rfc;
+mod send_sync;
 mod writes;
 
 /// The text of a file in `tests/fixtures`.

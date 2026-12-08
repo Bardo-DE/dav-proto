@@ -7,7 +7,8 @@
 //! `cargo run --example sync_address_book`
 
 use dav_proto::{
-    Error, Multiget, PropName, Request, SyncChange, SyncCollection, SyncEnd, SyncReport,
+    Error, Multiget, PropertyName, Request, SyncChange, SyncCollection, SyncEnd, SyncReport,
+    SyncToken,
 };
 
 const BOOK: &str = "https://dav.example.com/books/ada/";
@@ -37,10 +38,10 @@ fn canned_server(request: &Request) -> (u16, &'static str) {
 fn sync(token: &str) -> Result<SyncReport, Error> {
     let request = SyncCollection::new(BOOK)
         .token(token)
-        .prop(PropName::GETETAG)
+        .property(PropertyName::GETETAG)
         .build();
     let (status, body) = canned_server(&request);
-    if SyncReport::token_expired(status, body) {
+    if SyncReport::is_invalid_token(status, body.as_bytes()) {
         println!("the server forgot token {token:?}; listing everything again");
         return sync("");
     }
@@ -49,9 +50,9 @@ fn sync(token: &str) -> Result<SyncReport, Error> {
 
 fn main() -> Result<(), Error> {
     // A token saved by an earlier run, which the server has since forgotten.
-    let mut token = String::from("stale-token");
+    let mut token = SyncToken::from("stale-token");
     loop {
-        let report = sync(&token)?;
+        let report = sync(token.as_str())?;
         let mut to_fetch = Vec::new();
         for change in &report.changes {
             match change {
@@ -61,12 +62,16 @@ fn main() -> Result<(), Error> {
                     to_fetch.push(href.clone());
                 }
                 SyncChange::Removed { href } => println!("removed {href}"),
+                SyncChange::Unreadable { href, status } => {
+                    println!("could not read {href} ({status}); keeping what we have");
+                }
+                _ => {}
             }
         }
         if !to_fetch.is_empty() {
             // Fetch the changed cards in one request.
             let count = to_fetch.len();
-            let request = Multiget::addressbook(BOOK).hrefs(to_fetch).build();
+            let request = Multiget::address_book(BOOK).hrefs(to_fetch).build();
             println!(
                 "fetching {count} card(s) with one {} request",
                 request.method()
@@ -74,20 +79,21 @@ fn main() -> Result<(), Error> {
         }
         match report.end {
             SyncEnd::Complete(next) => {
-                println!("complete; next time start from {next:?}\n");
+                println!("complete; next time start from {next}\n");
                 if next == "tok-3" {
                     break;
                 }
                 token = next;
             }
             SyncEnd::Truncated(next) => {
-                println!("the server stopped early; asking again from {next:?}\n");
+                println!("the server stopped early; asking again from {next}\n");
                 token = next;
             }
-            SyncEnd::Missing => {
+            SyncEnd::NoToken => {
                 println!("no token in the reply; listing everything again\n");
-                token.clear();
+                token = SyncToken::default();
             }
+            _ => break,
         }
     }
     Ok(())

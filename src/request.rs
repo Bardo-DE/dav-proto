@@ -1,24 +1,24 @@
 use crate::xml::{HEAD, XML_TYPE, asked, escape, push_unique};
-use crate::{ETag, PropName, ns};
+use crate::{ETag, PropertyName, SyncToken, ns};
 use std::fmt::{self, Write as _};
 
 /// An HTTP request, ready to send with any client.
 ///
-/// Every builder in this crate ends in a `Request`. It carries the method, the path or URL
+/// Every builder in this crate ends in a `Request`. It carries the method, the URI
 /// you gave, the headers that matter (`Depth`, `Content-Type`, `If-Match`) and the body.
 /// Headers your client adds itself (`Host`, `Content-Length`, `Authorization`) are not here.
 ///
 /// With the `http` feature, `http::Request::try_from(request)` converts it.
 ///
 /// ```
-/// use dav_proto::{Depth, PropName, Propfind};
+/// use dav_proto::{Depth, PropertyName, Propfind};
 ///
 /// let request = Propfind::new("/dav/")
 ///     .depth(Depth::One)
-///     .prop(PropName::DISPLAYNAME)
+///     .property(PropertyName::DISPLAYNAME)
 ///     .build();
 /// assert_eq!(request.method(), "PROPFIND");
-/// assert_eq!(request.path(), "/dav/");
+/// assert_eq!(request.uri(), "/dav/");
 /// assert_eq!(request.header("depth"), Some("1"));
 /// assert!(request.body().contains("<d:displayname/>"));
 /// ```
@@ -26,16 +26,16 @@ use std::fmt::{self, Write as _};
 #[must_use]
 pub struct Request {
     method: &'static str,
-    path: String,
+    uri: String,
     headers: Vec<(&'static str, String)>,
     body: String,
 }
 
 impl Request {
-    pub(crate) fn new(method: &'static str, path: String) -> Self {
+    pub(crate) fn new(method: &'static str, uri: String) -> Self {
         Request {
             method,
-            path,
+            uri,
             headers: Vec::new(),
             body: String::new(),
         }
@@ -54,11 +54,11 @@ impl Request {
     /// An XML request, with its `Depth` header when it has one.
     pub(crate) fn xml(
         method: &'static str,
-        path: String,
+        uri: String,
         depth: Option<Depth>,
         body: String,
     ) -> Self {
-        let mut request = Request::new(method, path);
+        let mut request = Request::new(method, uri);
         if let Some(depth) = depth {
             request = request.with_header("Depth", depth.as_str());
         }
@@ -73,10 +73,12 @@ impl Request {
         self.method
     }
 
-    /// The path or URL, exactly as you gave it to the builder.
+    /// The request target, exactly as you gave it to the builder: a full URL such as
+    /// `https://dav.example.com/dav/`, or just a path such as `/dav/`. Send it as a URL when it
+    /// is one, and resolve it against your server's address when it is a path.
     #[must_use]
-    pub fn path(&self) -> &str {
-        &self.path
+    pub fn uri(&self) -> &str {
+        &self.uri
     }
 
     /// The headers to send, as name and value pairs.
@@ -136,16 +138,16 @@ impl fmt::Display for Depth {
 
 /// Builds a `PROPFIND` request (RFC 4918), which reads properties.
 ///
-/// With no [`prop`](Propfind::prop) it asks for all of them. The depth is `0` unless you
+/// With no [`property`](Propfind::property) it asks for all of them. The depth is `0` unless you
 /// change it.
 ///
 /// ```
-/// use dav_proto::{Depth, PropName, Propfind};
+/// use dav_proto::{Depth, PropertyName, Propfind};
 ///
 /// let request = Propfind::new("/dav/addressbooks/ada/")
 ///     .depth(Depth::One)
-///     .prop(PropName::DISPLAYNAME)
-///     .prop(PropName::RESOURCETYPE)
+///     .property(PropertyName::DISPLAYNAME)
+///     .property(PropertyName::RESOURCETYPE)
 ///     .build();
 /// assert_eq!(request.method(), "PROPFIND");
 /// assert_eq!(request.header("Depth"), Some("1"));
@@ -153,16 +155,16 @@ impl fmt::Display for Depth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct Propfind {
-    path: String,
+    uri: String,
     depth: Depth,
-    props: Vec<PropName>,
+    props: Vec<PropertyName>,
 }
 
 impl Propfind {
-    /// A `PROPFIND` of the resource at `path`, a path or a full URL.
-    pub fn new(path: impl Into<String>) -> Self {
+    /// A `PROPFIND` of the resource at `uri`, a path or a full URL.
+    pub fn new(uri: impl Into<String>) -> Self {
         Propfind {
-            path: path.into(),
+            uri: uri.into(),
             depth: Depth::Zero,
             props: Vec::new(),
         }
@@ -175,13 +177,13 @@ impl Propfind {
     }
 
     /// Asks for one more property.
-    pub fn prop(mut self, name: PropName) -> Self {
+    pub fn property(mut self, name: PropertyName) -> Self {
         push_unique(&mut self.props, name);
         self
     }
 
     /// Asks for several more properties.
-    pub fn props(mut self, names: impl IntoIterator<Item = PropName>) -> Self {
+    pub fn properties(mut self, names: impl IntoIterator<Item = PropertyName>) -> Self {
         for name in names {
             push_unique(&mut self.props, name);
         }
@@ -199,7 +201,7 @@ impl Propfind {
             r#"{HEAD}<d:propfind xmlns:d="{}">{what}</d:propfind>"#,
             ns::DAV
         );
-        Request::xml("PROPFIND", self.path, Some(self.depth), body)
+        Request::xml("PROPFIND", self.uri, Some(self.depth), body)
     }
 }
 
@@ -225,11 +227,11 @@ pub enum SyncLevel {
 /// [`SyncReport`](crate::SyncReport).
 ///
 /// ```
-/// use dav_proto::{PropName, SyncCollection};
+/// use dav_proto::{PropertyName, SyncCollection};
 ///
 /// let request = SyncCollection::new("/dav/book/")
 ///     .token("tok-1")
-///     .prop(PropName::GETETAG)
+///     .property(PropertyName::GETETAG)
 ///     .build();
 /// assert_eq!(request.method(), "REPORT");
 /// assert!(request.body().contains("<d:sync-token>tok-1</d:sync-token>"));
@@ -237,26 +239,26 @@ pub enum SyncLevel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct SyncCollection {
-    path: String,
-    token: String,
+    uri: String,
+    token: Option<SyncToken>,
     level: SyncLevel,
-    props: Vec<PropName>,
+    props: Vec<PropertyName>,
 }
 
 impl SyncCollection {
-    /// A report on the collection at `path`, a path or a full URL.
-    pub fn new(path: impl Into<String>) -> Self {
+    /// A report on the collection at `uri`, a path or a full URL.
+    pub fn new(uri: impl Into<String>) -> Self {
         SyncCollection {
-            path: path.into(),
-            token: String::new(),
+            uri: uri.into(),
+            token: None,
             level: SyncLevel::One,
             props: Vec::new(),
         }
     }
 
     /// Asks for the changes since `token`, the one the last report ended with.
-    pub fn token(mut self, token: impl Into<String>) -> Self {
-        self.token = token.into();
+    pub fn token(mut self, token: impl Into<SyncToken>) -> Self {
+        self.token = Some(token.into());
         self
     }
 
@@ -267,13 +269,13 @@ impl SyncCollection {
     }
 
     /// Asks for one more property of each changed member.
-    pub fn prop(mut self, name: PropName) -> Self {
+    pub fn property(mut self, name: PropertyName) -> Self {
         push_unique(&mut self.props, name);
         self
     }
 
     /// Asks for several more properties of each changed member.
-    pub fn props(mut self, names: impl IntoIterator<Item = PropName>) -> Self {
+    pub fn properties(mut self, names: impl IntoIterator<Item = PropertyName>) -> Self {
         for name in names {
             push_unique(&mut self.props, name);
         }
@@ -282,7 +284,7 @@ impl SyncCollection {
 
     /// Builds the request.
     pub fn build(self) -> Request {
-        let token = escape(&self.token);
+        let token = escape(self.token.as_ref().map_or("", SyncToken::as_str));
         let level = match self.level {
             SyncLevel::One => "1",
             SyncLevel::Infinite => "infinite",
@@ -292,7 +294,7 @@ impl SyncCollection {
             r#"{HEAD}<d:sync-collection xmlns:d="{}"><d:sync-token>{token}</d:sync-token><d:sync-level>{level}</d:sync-level><d:prop>{props}</d:prop></d:sync-collection>"#,
             ns::DAV
         );
-        Request::xml("REPORT", self.path, Some(Depth::Zero), body)
+        Request::xml("REPORT", self.uri, Some(Depth::Zero), body)
     }
 }
 
@@ -316,7 +318,7 @@ enum MultigetKind {
 /// ```
 /// use dav_proto::Multiget;
 ///
-/// let request = Multiget::addressbook("/dav/book/")
+/// let request = Multiget::address_book("/dav/book/")
 ///     .href("/dav/book/ada.vcf")
 ///     .href("/dav/book/grace.vcf")
 ///     .build();
@@ -326,25 +328,25 @@ enum MultigetKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct Multiget {
-    path: String,
+    uri: String,
     kind: MultigetKind,
     hrefs: Vec<String>,
 }
 
 impl Multiget {
-    /// A fetch of cards from the address book at `path`.
-    pub fn addressbook(path: impl Into<String>) -> Self {
+    /// A fetch of cards from the address book at `uri`.
+    pub fn address_book(uri: impl Into<String>) -> Self {
         Multiget {
-            path: path.into(),
+            uri: uri.into(),
             kind: MultigetKind::AddressBook,
             hrefs: Vec::new(),
         }
     }
 
-    /// A fetch of calendar objects from the calendar at `path`.
-    pub fn calendar(path: impl Into<String>) -> Self {
+    /// A fetch of calendar objects from the calendar at `uri`.
+    pub fn calendar(uri: impl Into<String>) -> Self {
         Multiget {
-            path: path.into(),
+            uri: uri.into(),
             kind: MultigetKind::Calendar,
             hrefs: Vec::new(),
         }
@@ -376,7 +378,7 @@ impl Multiget {
             r#"{HEAD}<c:{element} xmlns:d="{}" xmlns:c="{namespace}"><d:prop><d:getetag/><c:{data}/></d:prop>{hrefs}</c:{element}>"#,
             ns::DAV
         );
-        Request::xml("REPORT", self.path, Some(Depth::One), body)
+        Request::xml("REPORT", self.uri, Some(Depth::One), body)
     }
 }
 
@@ -437,9 +439,9 @@ const VCARD_TYPE: &str = "text/vcard; charset=utf-8";
 /// Builds a `PUT`, which creates or replaces a resource.
 ///
 /// A plain `PUT` overwrites whatever is there. Say what you expect instead:
-/// [`create_only`](Put::create_only) fails if something is already at the path, and
+/// [`create_only`](Put::create_only) fails if something is already at that URI, and
 /// [`if_match`](Put::if_match) fails if the resource is no longer the version you read. Either
-/// way the server answers 412, which [`Outcome::PreconditionFailed`](crate::Outcome) names,
+/// way the server answers 412, which [`WriteStatus::PreconditionFailed`](crate::WriteStatus) names,
 /// and nothing is overwritten.
 ///
 /// ```
@@ -457,21 +459,21 @@ const VCARD_TYPE: &str = "text/vcard; charset=utf-8";
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct Put {
-    path: String,
+    uri: String,
     content_type: String,
     body: String,
     condition: Condition,
 }
 
 impl Put {
-    /// A `PUT` of `body` to `path`, with the given `Content-Type`.
+    /// A `PUT` of `body` to `uri`, with the given `Content-Type`.
     pub fn new(
-        path: impl Into<String>,
+        uri: impl Into<String>,
         content_type: impl Into<String>,
         body: impl Into<String>,
     ) -> Self {
         Put {
-            path: path.into(),
+            uri: uri.into(),
             content_type: content_type.into(),
             body: body.into(),
             condition: Condition::Unconditional,
@@ -479,16 +481,16 @@ impl Put {
     }
 
     /// A `PUT` of an iCalendar object (`text/calendar`).
-    pub fn calendar(path: impl Into<String>, body: impl Into<String>) -> Self {
-        Put::new(path, ICAL_TYPE, body)
+    pub fn calendar(uri: impl Into<String>, body: impl Into<String>) -> Self {
+        Put::new(uri, ICAL_TYPE, body)
     }
 
     /// A `PUT` of a vCard (`text/vcard`).
-    pub fn card(path: impl Into<String>, body: impl Into<String>) -> Self {
-        Put::new(path, VCARD_TYPE, body)
+    pub fn card(uri: impl Into<String>, body: impl Into<String>) -> Self {
+        Put::new(uri, VCARD_TYPE, body)
     }
 
-    /// Fails with 412 if something is already at the path (`If-None-Match: *`).
+    /// Fails with 412 if something is already at that URI (`If-None-Match: *`).
     pub fn create_only(mut self) -> Self {
         self.condition = Condition::CreateOnly;
         self
@@ -496,25 +498,20 @@ impl Put {
 
     /// Fails with 412 unless the resource still has `etag` (`If-Match`).
     ///
+    /// With `None`, or a blank etag, the write is unconditional: for a resource whose server
+    /// never gave an etag.
+    ///
     /// A weak etag (`W/"..."`) never matches, so a server that sends only those refuses every
     /// update.
-    pub fn if_match(mut self, etag: impl Into<ETag>) -> Self {
-        let etag: ETag = etag.into();
-        self.condition = Condition::IfMatch(etag.into());
-        self
-    }
-
-    /// Like [`if_match`](Put::if_match), but with no etag (or a blank one) the write is
-    /// unconditional. For a resource whose server never gave an etag.
-    pub fn if_match_opt(mut self, etag: Option<ETag>) -> Self {
-        self.condition = Condition::from_etag(etag);
+    pub fn if_match(mut self, etag: impl Into<Option<ETag>>) -> Self {
+        self.condition = Condition::from_etag(etag.into());
         self
     }
 
     /// Builds the request.
     pub fn build(self) -> Request {
         let mut request =
-            Request::new("PUT", self.path).with_header("Content-Type", self.content_type);
+            Request::new("PUT", self.uri).with_header("Content-Type", self.content_type);
         if let Some((name, value)) = self.condition.header() {
             request = request.with_header(name, value);
         }
@@ -542,36 +539,30 @@ impl From<Put> for Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct Delete {
-    path: String,
+    uri: String,
     condition: Condition,
 }
 
 impl Delete {
-    /// A `DELETE` of the resource at `path`.
-    pub fn new(path: impl Into<String>) -> Self {
+    /// A `DELETE` of the resource at `uri`.
+    pub fn new(uri: impl Into<String>) -> Self {
         Delete {
-            path: path.into(),
+            uri: uri.into(),
             condition: Condition::Unconditional,
         }
     }
 
     /// Fails with 412 unless the resource still has `etag` (`If-Match`).
-    pub fn if_match(mut self, etag: impl Into<ETag>) -> Self {
-        let etag: ETag = etag.into();
-        self.condition = Condition::IfMatch(etag.into());
-        self
-    }
-
-    /// Like [`if_match`](Delete::if_match), but with no etag (or a blank one) the delete is
-    /// unconditional.
-    pub fn if_match_opt(mut self, etag: Option<ETag>) -> Self {
-        self.condition = Condition::from_etag(etag);
+    ///
+    /// With `None`, or a blank etag, the delete is unconditional.
+    pub fn if_match(mut self, etag: impl Into<Option<ETag>>) -> Self {
+        self.condition = Condition::from_etag(etag.into());
         self
     }
 
     /// Builds the request.
     pub fn build(self) -> Request {
-        let mut request = Request::new("DELETE", self.path);
+        let mut request = Request::new("DELETE", self.uri);
         if let Some((name, value)) = self.condition.header() {
             request = request.with_header(name, value);
         }
@@ -612,11 +603,11 @@ mod tests {
     #[test]
     fn a_propfind_names_each_property_in_its_namespace() {
         let request = Propfind::new("/")
-            .props([
-                PropName::CURRENT_USER_PRINCIPAL,
-                PropName::ADDRESSBOOK_HOME_SET,
-                PropName::CALENDAR_HOME_SET,
-                PropName::CALENDAR_COLOR,
+            .properties([
+                PropertyName::CURRENT_USER_PRINCIPAL,
+                PropertyName::ADDRESS_BOOK_HOME_SET,
+                PropertyName::CALENDAR_HOME_SET,
+                PropertyName::CALENDAR_COLOR,
             ])
             .build();
         let want: Vec<(Option<String>, String)> = [
@@ -645,8 +636,8 @@ mod tests {
     #[test]
     fn a_repeated_property_is_asked_once() {
         let request = Propfind::new("/")
-            .prop(PropName::GETETAG)
-            .prop(PropName::GETETAG)
+            .property(PropertyName::GETETAG)
+            .property(PropertyName::GETETAG)
             .build();
         assert_eq!(asked_names(request.body()).len(), 1);
     }
@@ -656,7 +647,7 @@ mod tests {
         let request = SyncCollection::new("/b/")
             .token("t&<1>")
             .level(SyncLevel::Infinite)
-            .props([PropName::GETETAG, PropName::GETCONTENTLENGTH])
+            .properties([PropertyName::GETETAG, PropertyName::GETCONTENTLENGTH])
             .build();
         assert_eq!(request.method(), "REPORT");
         assert_eq!(request.header("Depth"), Some("0"));
@@ -671,7 +662,9 @@ mod tests {
         assert_eq!(text_of("sync-token").as_deref(), Some("t&<1>"));
         assert_eq!(text_of("sync-level").as_deref(), Some("infinite"));
         assert_eq!(asked_names(request.body()).len(), 2);
-        let first = SyncCollection::new("/b/").prop(PropName::GETETAG).build();
+        let first = SyncCollection::new("/b/")
+            .property(PropertyName::GETETAG)
+            .build();
         assert!(first.body().contains("<d:sync-token></d:sync-token>"));
         assert!(first.body().contains("<d:sync-level>1</d:sync-level>"));
     }
@@ -703,14 +696,14 @@ mod tests {
             .create_only()
             .build();
         assert_eq!(create.method(), "PUT");
-        assert_eq!(create.path(), "/cal/a.ics");
+        assert_eq!(create.uri(), "/cal/a.ics");
         assert_eq!(create.header("content-type"), Some(ICAL_TYPE));
         assert_eq!(create.header("If-None-Match"), Some("*"));
         assert_eq!(create.header("If-Match"), None);
         assert!(create.body().starts_with("BEGIN:VCALENDAR"));
 
         let update = Put::card("/book/a.vcf", "BEGIN:VCARD\r\nEND:VCARD\r\n")
-            .if_match("\"e1\"")
+            .if_match(ETag::new("\"e1\""))
             .build();
         assert_eq!(update.header("Content-Type"), Some(VCARD_TYPE));
         assert_eq!(update.header("If-Match"), Some("\"e1\""));
@@ -723,25 +716,25 @@ mod tests {
     #[test]
     fn a_missing_or_blank_etag_is_no_condition() {
         for etag in [None, Some(ETag::new("")), Some(ETag::new("  "))] {
-            let put = Put::card("/b/a.vcf", "x")
-                .if_match_opt(etag.clone())
-                .build();
+            let put = Put::card("/b/a.vcf", "x").if_match(etag.clone()).build();
             assert_eq!(put.header("If-Match"), None, "{etag:?}");
         }
         let put = Put::card("/b/a.vcf", "x")
-            .if_match_opt(Some(ETag::new(" \"e\" ")))
+            .if_match(ETag::new(" \"e\" "))
             .build();
         assert_eq!(put.header("If-Match"), Some("\"e\""));
     }
 
     #[test]
     fn an_etag_cannot_start_another_header() {
-        let hostile = Delete::new("/a").if_match("\"e1\"\r\nX-Evil: 1").build();
+        let hostile = Delete::new("/a")
+            .if_match(ETag::new("\"e1\"\r\nX-Evil: 1"))
+            .build();
         let value = hostile.header("If-Match").unwrap();
         assert!(!value.contains(['\r', '\n']), "{value:?}");
         assert_eq!(hostile.headers().count(), 1);
         // Nothing printable left: a value no server issued, not an empty header.
-        let none = Delete::new("/a").if_match("\r\n").build();
+        let none = Delete::new("/a").if_match(ETag::new("\u{1}\u{2}")).build();
         assert_eq!(none.header("If-Match"), Some("\"\""));
     }
 
@@ -750,8 +743,10 @@ mod tests {
         let blind = Delete::new("/cal/a.ics").build();
         assert_eq!(blind.method(), "DELETE");
         assert_eq!(blind.headers().count(), 0);
-        assert!(blind.body().is_empty());
-        let careful = Delete::new("/cal/a.ics").if_match("\"e2\"").build();
+        assert_eq!(blind.body(), "");
+        let careful = Delete::new("/cal/a.ics")
+            .if_match(ETag::new("\"e2\""))
+            .build();
         assert_eq!(careful.header("If-Match"), Some("\"e2\""));
     }
 

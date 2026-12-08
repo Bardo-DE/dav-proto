@@ -6,7 +6,7 @@
 //!
 //! `cargo run --example write_a_card`
 
-use dav_proto::{ETag, Outcome, Put, Request, Written};
+use dav_proto::{ETag, Put, Request, WriteResponse, WriteStatus};
 
 const CARD_URL: &str = "https://dav.example.com/books/ada/lovelace.vcf";
 
@@ -43,9 +43,9 @@ fn main() {
         .create_only()
         .build();
     let (status, headers) = canned_server(&request, &mut server);
-    let written = Written::new(status, headers);
-    println!("create: {:?}", written.outcome);
-    assert_eq!(written.outcome, Outcome::Created);
+    let written = WriteResponse::from_parts(status, headers);
+    println!("create: {:?}", written.status);
+    assert_eq!(written.status, WriteStatus::Created);
     let mut etag: ETag = written.etag.expect("the server sent an etag");
 
     // 2. Update it, but only if it is still the version we wrote.
@@ -53,9 +53,9 @@ fn main() {
         .if_match(etag.clone())
         .build();
     let (status, headers) = canned_server(&request, &mut server);
-    let written = Written::new(status, headers);
-    println!("update: {:?}", written.outcome);
-    assert_eq!(written.outcome, Outcome::Updated);
+    let written = WriteResponse::from_parts(status, headers);
+    println!("update: {:?}", written.status);
+    assert_eq!(written.status, WriteStatus::Updated);
     // Keep the new etag. Without one, read the card again before the next update.
     if let Some(new) = written.etag {
         etag = new;
@@ -68,13 +68,13 @@ fn main() {
         .if_match(stale)
         .build();
     let (status, headers) = canned_server(&request, &mut server);
-    match Written::new(status, headers).outcome {
-        Outcome::PreconditionFailed => {
+    match WriteResponse::from_parts(status, headers).status {
+        WriteStatus::PreconditionFailed => {
             // Nothing was overwritten. Read the card again, merge, and send again.
             println!("update: 412, somebody else changed the card; read it again and merge");
         }
-        Outcome::Updated => println!("update: done"),
-        other if other.is_permanent_failure() => println!("update: refused for good ({other:?})"),
-        other => println!("update: {other:?}; try again later"),
+        WriteStatus::Updated => println!("update: done"),
+        other if other.is_retryable() => println!("update: {other:?}; try again later"),
+        other => println!("update: refused for good ({other:?})"),
     }
 }

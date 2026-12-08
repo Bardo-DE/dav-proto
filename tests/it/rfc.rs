@@ -3,8 +3,8 @@
 
 use crate::{fixture, fixture_text};
 use dav_proto::{
-    DavError, ETag, PropName, PropStatus, SyncChange, SyncEnd, SyncReport, Violation, caldav,
-    carddav,
+    ETag, ErrorBody, Precondition, PropertyName, PropertyStatus, ResourceType, SyncChange, SyncEnd,
+    SyncReport, SyncToken, caldav, carddav,
 };
 
 #[test]
@@ -26,8 +26,8 @@ fn every_rfc_fixture_cites_its_section_on_the_first_line() {
     assert!(seen >= 10, "{seen}");
 }
 
-fn violations(body: &str) -> Vec<Violation> {
-    body.parse::<DavError>().unwrap().violations().to_vec()
+fn preconditions(body: &str) -> Vec<Precondition> {
+    body.parse::<ErrorBody>().unwrap().preconditions().to_vec()
 }
 
 #[test]
@@ -41,12 +41,12 @@ fn rfc4791_7_8_1_a_time_range_query_reply() {
             "http://cal.example.com/bernard/work/abcd3.ics"
         ]
     );
-    let first = caldav::Props::of(&reply.responses()[0]);
+    let first = caldav::CalendarProperties::from(&reply.responses()[0]);
     assert_eq!(first.etag.unwrap(), "\"fffff-abcd2\"");
     let data = first.calendar_data.unwrap();
     assert!(data.starts_with("BEGIN:VCALENDAR"), "{data}");
     assert!(data.contains("SUMMARY:Event #2 bis bis"), "{data}");
-    let second = caldav::Props::of(&reply.responses()[1]);
+    let second = caldav::CalendarProperties::from(&reply.responses()[1]);
     assert_eq!(second.etag.unwrap(), "\"fffff-abcd3\"");
     assert!(
         second
@@ -60,7 +60,7 @@ fn rfc4791_7_8_1_a_time_range_query_reply() {
 fn rfc4791_7_8_3_an_expanded_reply_has_one_component_per_instance() {
     let reply = fixture("rfc4791-7.8.3-calendar-query-expanded.xml");
     assert_eq!(reply.len(), 2);
-    let data = caldav::Props::of(&reply.responses()[0])
+    let data = caldav::CalendarProperties::from(&reply.responses()[0])
         .calendar_data
         .unwrap();
     assert!(data.contains("RECURRENCE-ID:20060103T170000"), "{data}");
@@ -71,20 +71,20 @@ fn rfc4791_7_8_3_an_expanded_reply_has_one_component_per_instance() {
 fn rfc4791_7_8_10_an_unsupported_filter_is_a_403_body_that_names_it() {
     let body = fixture_text("rfc4791-7.8.10-supported-filter.xml");
     assert_eq!(
-        violations(&body),
-        [Violation::Other(PropName::new(
+        preconditions(&body),
+        [Precondition::Other(PropertyName::new(
             "urn:ietf:params:xml:ns:caldav",
             "supported-filter"
         ))]
     );
-    assert!(!SyncReport::token_expired(403, &body));
+    assert!(!SyncReport::is_invalid_token(403, body.as_bytes()));
 }
 
 #[test]
 fn rfc6352_8_6_3_a_nickname_query_reply() {
     let reply = fixture("rfc6352-8.6.3-addressbook-query.xml");
     assert_eq!(reply.len(), 1);
-    let card = carddav::Props::of(&reply.responses()[0]);
+    let card = carddav::AddressBookProperties::from(&reply.responses()[0]);
     assert_eq!(card.etag.unwrap(), "\"23ba4d-ff11fb\"");
     let data = card.address_data.unwrap();
     assert!(data.contains("NICKNAME:me"), "{data}");
@@ -96,7 +96,7 @@ fn rfc6352_8_6_4_a_name_or_email_query_reply() {
     let reply = fixture("rfc6352-8.6.4-addressbook-query-anyof.xml");
     let found: Vec<(&str, Option<ETag>)> = reply
         .iter()
-        .map(|r| (r.href(), carddav::Props::of(r).etag))
+        .map(|r| (r.href(), carddav::AddressBookProperties::from(r).etag))
         .collect();
     assert_eq!(
         found,
@@ -120,17 +120,17 @@ fn rfc6352_8_6_5_a_limited_query_ends_with_a_507_for_the_collection() {
     let collection = &reply.responses()[0];
     assert_eq!(collection.href(), "/home/bernard/addressbook/");
     assert_eq!(collection.status(), Some(507));
-    assert!(collection.props().is_empty());
+    assert_eq!(collection.properties(), []);
     for card in &reply.responses()[1..] {
         assert_eq!(card.status(), None);
-        assert!(carddav::Props::of(card).etag.is_some());
+        assert!(carddav::AddressBookProperties::from(card).etag.is_some());
     }
 }
 
 #[test]
 fn rfc6578_3_8_an_initial_sync_lists_every_member_with_its_token() {
     let status = fixture("rfc6578-3.8-sync-initial.xml");
-    let report = status.sync_report();
+    let report = SyncReport::from(&status);
     let changed = |href: &str, etag: &str| SyncChange::Changed {
         href: href.into(),
         etag: Some(ETag::new(etag)),
@@ -157,24 +157,24 @@ fn rfc6578_3_8_an_initial_sync_lists_every_member_with_its_token() {
         SyncEnd::Complete("http://example.com/ns/sync/1234".into())
     );
     // The proprietary property the client asked for is missing on two of the three.
-    let bigbox = PropName::new("urn:ns.example.com:boxschema", "bigbox");
+    let bigbox = PropertyName::new("urn:ns.example.com:boxschema", "bigbox");
     assert_eq!(
-        status.responses()[0].prop(&bigbox).unwrap().status,
-        PropStatus::Found
+        status.responses()[0].property(&bigbox).unwrap().status,
+        PropertyStatus::Found
     );
     assert_eq!(
-        status.responses()[1].prop(&bigbox).unwrap().status,
-        PropStatus::Missing
+        status.responses()[1].property(&bigbox).unwrap().status,
+        PropertyStatus::Missing
     );
     assert_eq!(
-        status.responses()[1].value(&PropName::GETETAG),
+        status.responses()[1].value(&PropertyName::GETETAG),
         Some("\"00002-abcd1\"")
     );
 }
 
 #[test]
 fn rfc6578_3_10_a_truncated_sync_continues_from_its_token() {
-    let report = fixture("rfc6578-3.10-sync-truncated.xml").sync_report();
+    let report = SyncReport::from(&fixture("rfc6578-3.10-sync-truncated.xml"));
     assert_eq!(report.changes.len(), 2);
     assert_eq!(
         report.end,
@@ -186,21 +186,21 @@ fn rfc6578_3_10_a_truncated_sync_continues_from_its_token() {
 fn rfc6578_3_12_a_limit_the_server_cannot_honour_is_not_an_expired_token() {
     let body = fixture_text("rfc6578-3.12-number-of-matches.xml");
     assert_eq!(
-        violations(&body),
-        [Violation::Other(PropName::new(
+        preconditions(&body),
+        [Precondition::Other(PropertyName::new(
             "DAV:",
             "number-of-matches-within-limits"
         ))]
     );
-    assert!(!SyncReport::token_expired(507, &body));
+    assert!(!SyncReport::is_invalid_token(507, body.as_bytes()));
 }
 
 #[test]
 fn rfc4918_7_5_2_a_locked_collection_names_the_lock_condition() {
     let body = fixture_text("rfc4918-7.5.2-lock-token-submitted.xml");
     assert_eq!(
-        violations(&body),
-        [Violation::Other(PropName::new(
+        preconditions(&body),
+        [Precondition::Other(PropertyName::new(
             "DAV:",
             "lock-token-submitted"
         ))]
@@ -210,31 +210,28 @@ fn rfc4918_7_5_2_a_locked_collection_names_the_lock_condition() {
 #[test]
 fn a_calendar_listing_reads_its_apple_and_calendarserver_properties() {
     let listing = fixture("generic-caldav-calendars.xml");
-    let work = caldav::Props::of(&listing.responses()[0]);
+    let work = caldav::CalendarProperties::from(&listing.responses()[0]);
     assert!(work.is_calendar());
     assert_eq!(work.display_name.as_deref(), Some("Work"));
     assert_eq!(work.description.as_deref(), Some("Meetings and deadlines"));
     assert_eq!(work.color.as_deref(), Some("#FF5800FF"));
     assert_eq!(work.ctag.as_deref(), Some("http://example.test/ctag/42"));
     assert_eq!(
-        work.sync_token.as_deref(),
+        work.sync_token.as_ref().map(SyncToken::as_str),
         Some("http://example.test/sync/7")
     );
     assert_eq!(work.supported_components, ["VEVENT", "VTODO"]);
     assert!(work.supports(caldav::Component::Event));
-    let tasks = caldav::Props::of(&listing.responses()[1]);
+    let tasks = caldav::CalendarProperties::from(&listing.responses()[1]);
     assert_eq!(tasks.supported_components, ["VTODO"]);
     assert!(!tasks.supports(caldav::Component::Event));
     // What the server said it does not have is left out, not empty.
     assert_eq!(tasks.color, None);
     assert_eq!(tasks.ctag, None);
-    let inbox = caldav::Props::of(&listing.responses()[2]);
+    let inbox = caldav::CalendarProperties::from(&listing.responses()[2]);
     assert_eq!(
-        inbox.resource,
-        [
-            dav_proto::Resource::Collection,
-            dav_proto::Resource::ScheduleInbox
-        ]
+        inbox.resource_types,
+        [ResourceType::Collection, ResourceType::ScheduleInbox]
     );
     assert!(!inbox.is_calendar());
 }

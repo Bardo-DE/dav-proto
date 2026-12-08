@@ -1,12 +1,14 @@
 //! `CalDAV` (RFC 4791): calendar queries, making calendars, and a typed view of a calendar's
 //! properties.
 //!
-//! Besides the standard `CalDAV` properties, [`Props`] reads Apple's `calendar-color` and the
-//! `CalendarServer` `getctag`, which Nextcloud, iCloud, Radicale and others serve.
+//! Besides the standard `CalDAV` properties, [`CalendarProperties`] reads Apple's
+//! `calendar-color` and the `CalendarServer` `getctag`, which Nextcloud, iCloud, Radicale and
+//! others serve.
 
 use crate::xml::{HEAD, XML_TYPE, asked, escape, push_unique};
-use crate::{Depth, ETag, PropName, Request, Resource, Response, ns};
+use crate::{Depth, ETag, Error, PropertyName, Request, ResourceType, Response, SyncToken, ns};
 use std::fmt::{self, Write as _};
+use std::str::FromStr;
 
 /// A kind of iCalendar component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -33,11 +35,20 @@ impl Component {
             Component::FreeBusy => "VFREEBUSY",
         }
     }
+}
 
-    /// The component a name stands for, whatever its case. `None` for a kind this crate has
-    /// no name for, such as `VAVAILABILITY`.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
+impl fmt::Display for Component {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Component {
+    type Err = Error;
+
+    /// Reads a component name, whatever its case. A kind this crate has no name for, such as
+    /// `VAVAILABILITY`, is [`Error::UnknownComponent`].
+    fn from_str(name: &str) -> Result<Self, Error> {
         const ALL: [Component; 4] = [
             Component::Event,
             Component::Todo,
@@ -46,12 +57,157 @@ impl Component {
         ];
         ALL.into_iter()
             .find(|c| c.as_str().eq_ignore_ascii_case(name.trim()))
+            .ok_or_else(|| Error::UnknownComponent(name.to_owned()))
     }
 }
 
-impl fmt::Display for Component {
+/// A time in UTC as iCalendar writes it: `20060104T000000Z`.
+///
+/// The crate has no clock and no time zones. This only holds a time that is well formed and
+/// real (month 1 to 12, a day the month has, hour 0 to 23, minute 0 to 59, second 0 to 60,
+/// which allows a leap second), so a query never carries a malformed date.
+///
+/// ```
+/// use dav_proto::caldav::UtcDateTime;
+///
+/// let start: UtcDateTime = "20060104T000000Z".parse()?;
+/// assert_eq!(start, UtcDateTime::new(2006, 1, 4, 0, 0, 0)?);
+/// assert_eq!(start.to_string(), "20060104T000000Z");
+/// assert!("20060230T000000Z".parse::<UtcDateTime>().is_err());
+/// # Ok::<(), dav_proto::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UtcDateTime {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+}
+
+impl UtcDateTime {
+    /// A time from its parts: year 0 to 9999, month 1 to 12, and so on.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::InvalidDateTime`] when a part is out of range, or the day is not one
+    /// the month has.
+    pub fn new(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+    ) -> Result<Self, Error> {
+        let valid = year <= 9999
+            && (1..=12).contains(&month)
+            && day >= 1
+            && day <= days_in_month(year, month)
+            && hour <= 23
+            && minute <= 59
+            && second <= 60;
+        if valid {
+            Ok(UtcDateTime {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+            })
+        } else {
+            Err(Error::InvalidDateTime(format!(
+                "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
+            )))
+        }
+    }
+
+    /// The year.
+    #[must_use]
+    pub fn year(self) -> u16 {
+        self.year
+    }
+
+    /// The month, 1 to 12.
+    #[must_use]
+    pub fn month(self) -> u8 {
+        self.month
+    }
+
+    /// The day of the month, from 1.
+    #[must_use]
+    pub fn day(self) -> u8 {
+        self.day
+    }
+
+    /// The hour, 0 to 23.
+    #[must_use]
+    pub fn hour(self) -> u8 {
+        self.hour
+    }
+
+    /// The minute, 0 to 59.
+    #[must_use]
+    pub fn minute(self) -> u8 {
+        self.minute
+    }
+
+    /// The second, 0 to 60.
+    #[must_use]
+    pub fn second(self) -> u8 {
+        self.second
+    }
+}
+
+fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+impl fmt::Display for UtcDateTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        write!(
+            f,
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+}
+
+impl FromStr for UtcDateTime {
+    type Err = Error;
+
+    /// Reads `YYYYMMDDTHHMMSSZ`, nothing else.
+    fn from_str(text: &str) -> Result<Self, Error> {
+        let invalid = || Error::InvalidDateTime(text.to_owned());
+        let shaped = text.len() == 16
+            && text.bytes().enumerate().all(|(i, b)| match i {
+                8 => b == b'T',
+                15 => b == b'Z',
+                _ => b.is_ascii_digit(),
+            });
+        if !shaped {
+            return Err(invalid());
+        }
+        let part = |from: usize, to: usize| text.get(from..to)?.parse::<u16>().ok();
+        let narrow = |value: Option<u16>| value.and_then(|v| u8::try_from(v).ok());
+        UtcDateTime::new(
+            part(0, 4).ok_or_else(invalid)?,
+            narrow(part(4, 6)).ok_or_else(invalid)?,
+            narrow(part(6, 8)).ok_or_else(invalid)?,
+            narrow(part(9, 11)).ok_or_else(invalid)?,
+            narrow(part(11, 13)).ok_or_else(invalid)?,
+            narrow(part(13, 15)).ok_or_else(invalid)?,
+        )
+        .map_err(|_error| invalid())
     }
 }
 
@@ -69,16 +225,16 @@ impl fmt::Display for Component {
 ///   </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
 /// </d:multistatus>"#;
 /// let reply: Multistatus = body.parse()?;
-/// let props = caldav::Props::of(&reply.responses()[0]);
+/// let props = caldav::CalendarProperties::from(&reply.responses()[0]);
 /// assert!(props.is_calendar());
 /// assert_eq!(props.display_name.as_deref(), Some("Work"));
 /// # Ok::<(), dav_proto::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
-pub struct Props {
+pub struct CalendarProperties {
     /// The kinds named in `resourcetype`.
-    pub resource: Vec<Resource>,
+    pub resource_types: Vec<ResourceType>,
     /// `current-user-principal`: the principal's href.
     pub current_user_principal: Option<String>,
     /// `calendar-home-set`: the collections that hold the principal's calendars.
@@ -94,7 +250,7 @@ pub struct Props {
     /// `getctag`, the `CalendarServer` collection tag.
     pub ctag: Option<String>,
     /// `sync-token` of the collection.
-    pub sync_token: Option<String>,
+    pub sync_token: Option<SyncToken>,
     /// `calendar-data`: the object as iCalendar text.
     pub calendar_data: Option<String>,
     /// The names in `supported-calendar-component-set` (`VEVENT`, `VTODO`, ...), as written.
@@ -106,29 +262,28 @@ pub struct Props {
     pub schedule_outbox: Option<String>,
 }
 
-impl Props {
+impl From<&Response> for CalendarProperties {
     /// The properties `response` returned with a 2xx status.
-    #[must_use]
-    pub fn of(response: &Response) -> Self {
-        let text = |name: &PropName| response.value(name).map(str::to_owned);
-        let href = |name: &PropName| response.first_href(name).map(str::to_owned);
-        Props {
-            resource: response.resources(),
-            current_user_principal: href(&PropName::CURRENT_USER_PRINCIPAL),
+    fn from(response: &Response) -> Self {
+        let text = |name: &PropertyName| response.value(name).map(str::to_owned);
+        let href = |name: &PropertyName| response.first_href(name).map(str::to_owned);
+        CalendarProperties {
+            resource_types: response.resource_types(),
+            current_user_principal: href(&PropertyName::CURRENT_USER_PRINCIPAL),
             calendar_home_set: response
-                .hrefs(&PropName::CALENDAR_HOME_SET)
+                .hrefs(&PropertyName::CALENDAR_HOME_SET)
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
-            display_name: text(&PropName::DISPLAYNAME),
-            description: text(&PropName::CALENDAR_DESCRIPTION),
-            color: text(&PropName::CALENDAR_COLOR),
-            etag: response.value(&PropName::GETETAG).map(ETag::from),
-            ctag: text(&PropName::GETCTAG),
-            sync_token: text(&PropName::SYNC_TOKEN),
-            calendar_data: text(&PropName::CALENDAR_DATA),
+            display_name: text(&PropertyName::DISPLAYNAME),
+            description: text(&PropertyName::CALENDAR_DESCRIPTION),
+            color: text(&PropertyName::CALENDAR_COLOR),
+            etag: response.value(&PropertyName::GETETAG).map(ETag::from),
+            ctag: text(&PropertyName::GETCTAG),
+            sync_token: text(&PropertyName::SYNC_TOKEN).map(SyncToken::from),
+            calendar_data: text(&PropertyName::CALENDAR_DATA),
             supported_components: response
-                .found_prop(&PropName::SUPPORTED_CALENDAR_COMPONENT_SET)
+                .found_prop(&PropertyName::SUPPORTED_CALENDAR_COMPONENT_SET)
                 .map(|prop| {
                     prop.children
                         .iter()
@@ -138,15 +293,17 @@ impl Props {
                         .collect()
                 })
                 .unwrap_or_default(),
-            schedule_inbox: href(&PropName::SCHEDULE_INBOX_URL),
-            schedule_outbox: href(&PropName::SCHEDULE_OUTBOX_URL),
+            schedule_inbox: href(&PropertyName::SCHEDULE_INBOX_URL),
+            schedule_outbox: href(&PropertyName::SCHEDULE_OUTBOX_URL),
         }
     }
+}
 
+impl CalendarProperties {
     /// Whether the resource is a calendar collection.
     #[must_use]
     pub fn is_calendar(&self) -> bool {
-        self.resource.contains(&Resource::Calendar)
+        self.resource_types.contains(&ResourceType::Calendar)
     }
 
     /// Whether the calendar takes `component`. A server that did not name its set takes every
@@ -161,55 +318,52 @@ impl Props {
     }
 }
 
-impl From<&Response> for Props {
-    fn from(response: &Response) -> Self {
-        Props::of(response)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum Data {
     Omit,
     #[default]
     Full,
     Expanded {
-        start: String,
-        end: String,
+        start: UtcDateTime,
+        end: UtcDateTime,
     },
 }
 
 /// Builds a `calendar-query` `REPORT` (RFC 4791 section 7.8), which asks the server for the
 /// objects of one component kind, optionally those in a time range.
 ///
-/// Each match comes back with its `getetag` and its `calendar-data`. Dates are iCalendar UTC
-/// text such as `20260105T000000Z`; this crate has no clock and does not check them.
+/// Each match comes back with its `getetag` and its `calendar-data`. Times are
+/// [`UtcDateTime`] values, iCalendar UTC times such as `20260105T000000Z`.
 ///
 /// ```
-/// use dav_proto::caldav::CalendarQuery;
+/// use dav_proto::caldav::{CalendarQuery, UtcDateTime};
 ///
+/// let start: UtcDateTime = "20260101T000000Z".parse()?;
+/// let end: UtcDateTime = "20260201T000000Z".parse()?;
 /// let request = CalendarQuery::new("/dav/cal/work/")
 ///     .events()
-///     .between("20260101T000000Z", "20260201T000000Z")
+///     .time_range(start, end)
 ///     .build();
 /// assert_eq!(request.method(), "REPORT");
 /// assert!(request.body().contains(r#"<c:time-range start="20260101T000000Z""#));
+/// # Ok::<(), dav_proto::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct CalendarQuery {
-    path: String,
+    uri: String,
     component: Component,
-    start: Option<String>,
-    end: Option<String>,
+    start: Option<UtcDateTime>,
+    end: Option<UtcDateTime>,
     data: Data,
-    props: Vec<PropName>,
+    props: Vec<PropertyName>,
 }
 
 impl CalendarQuery {
-    /// A query of the calendar at `path`, for events.
-    pub fn new(path: impl Into<String>) -> Self {
+    /// A query of the calendar at `uri`, for events.
+    pub fn new(uri: impl Into<String>) -> Self {
         CalendarQuery {
-            path: path.into(),
+            uri: uri.into(),
             component: Component::Event,
             start: None,
             end: None,
@@ -234,51 +388,46 @@ impl CalendarQuery {
         self.component(Component::Todo)
     }
 
-    /// Matches components that overlap the time from `start` up to `end`. A recurring
-    /// component matches when any of its instances does.
-    pub fn between(self, start: impl Into<String>, end: impl Into<String>) -> Self {
-        self.after(start).before(end)
-    }
-
-    /// Matches components that end after `start`, with no upper limit.
-    pub fn after(mut self, start: impl Into<String>) -> Self {
-        self.start = Some(start.into());
-        self
-    }
-
-    /// Matches components that start before `end`, with no lower limit.
-    pub fn before(mut self, end: impl Into<String>) -> Self {
-        self.end = Some(end.into());
+    /// Matches components that overlap the time from `start` up to `end` (RFC 4791 section
+    /// 9.9). A recurring component matches when any of its instances does.
+    ///
+    /// Either end may be `None` to leave it open: with no `end` the range has no upper limit
+    /// (components that end after `start`), and with no `start` no lower limit (components
+    /// that start before `end`). With both `None` there is no time range.
+    pub fn time_range(
+        mut self,
+        start: impl Into<Option<UtcDateTime>>,
+        end: impl Into<Option<UtcDateTime>>,
+    ) -> Self {
+        self.start = start.into();
+        self.end = end.into();
         self
     }
 
     /// Returns each recurring component as one component per instance between `start` and
     /// `end`, with no `RRULE` (RFC 4791 section 9.6.5).
-    pub fn expand(mut self, start: impl Into<String>, end: impl Into<String>) -> Self {
-        self.data = Data::Expanded {
-            start: start.into(),
-            end: end.into(),
-        };
+    pub fn expand(mut self, start: UtcDateTime, end: UtcDateTime) -> Self {
+        self.data = Data::Expanded { start, end };
         self
     }
 
     /// Returns the etags alone, without `calendar-data`.
-    pub fn without_data(mut self) -> Self {
+    pub fn without_calendar_data(mut self) -> Self {
         self.data = Data::Omit;
         self
     }
 
     /// Asks for one more property of each match.
-    pub fn prop(mut self, name: PropName) -> Self {
+    pub fn property(mut self, name: PropertyName) -> Self {
         push_unique(&mut self.props, name);
         self
     }
 
     /// Builds the request.
     pub fn build(self) -> Request {
-        let mut wanted = vec![PropName::GETETAG];
+        let mut wanted = vec![PropertyName::GETETAG];
         for name in self.props {
-            if name != PropName::CALENDAR_DATA {
+            if name != PropertyName::CALENDAR_DATA {
                 push_unique(&mut wanted, name);
             }
         }
@@ -289,18 +438,16 @@ impl CalendarQuery {
             Data::Expanded { start, end } => {
                 let _ = write!(
                     props,
-                    r#"<c:calendar-data><c:expand start="{}" end="{}"/></c:calendar-data>"#,
-                    escape(start),
-                    escape(end)
+                    r#"<c:calendar-data><c:expand start="{start}" end="{end}"/></c:calendar-data>"#
                 );
             }
         }
         let name = self.component.as_str();
         let filter = if self.start.is_some() || self.end.is_some() {
             let mut range = String::from("<c:time-range");
-            for (attribute, value) in [("start", &self.start), ("end", &self.end)] {
+            for (attribute, value) in [("start", self.start), ("end", self.end)] {
                 if let Some(value) = value {
-                    let _ = write!(range, r#" {attribute}="{}""#, escape(value));
+                    let _ = write!(range, r#" {attribute}="{value}""#);
                 }
             }
             range.push_str("/>");
@@ -313,7 +460,7 @@ impl CalendarQuery {
             ns::DAV,
             ns::CALDAV
         );
-        Request::xml("REPORT", self.path, Some(Depth::One), body)
+        Request::xml("REPORT", self.uri, Some(Depth::One), body)
     }
 }
 
@@ -337,17 +484,17 @@ impl From<CalendarQuery> for Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct MakeCalendar {
-    path: String,
+    uri: String,
     display_name: Option<String>,
     description: Option<String>,
     components: Vec<Component>,
 }
 
 impl MakeCalendar {
-    /// A new calendar at `path`.
-    pub fn new(path: impl Into<String>) -> Self {
+    /// A new calendar at `uri`.
+    pub fn new(uri: impl Into<String>) -> Self {
         MakeCalendar {
-            path: path.into(),
+            uri: uri.into(),
             display_name: None,
             description: None,
             components: Vec::new(),
@@ -396,7 +543,7 @@ impl MakeCalendar {
             ns::DAV,
             ns::CALDAV
         );
-        Request::new("MKCALENDAR", self.path)
+        Request::new("MKCALENDAR", self.uri)
             .with_header("Content-Type", XML_TYPE)
             .with_body(body)
     }
@@ -435,8 +582,12 @@ mod tests {
             .and_then(|n| n.attribute(attribute))
     }
 
-    fn props_of(xml: &str) -> Props {
-        Props::of(&xml.parse::<Multistatus>().unwrap().responses()[0])
+    fn time(text: &str) -> UtcDateTime {
+        text.parse().unwrap()
+    }
+
+    fn props_of(xml: &str) -> CalendarProperties {
+        CalendarProperties::from(&xml.parse::<Multistatus>().unwrap().responses()[0])
     }
 
     #[test]
@@ -444,7 +595,7 @@ mod tests {
         // RFC 4791 section 7.8.1.
         let request = CalendarQuery::new("/cal/")
             .events()
-            .between("20060104T000000Z", "20060105T000000Z")
+            .time_range(time("20060104T000000Z"), time("20060105T000000Z"))
             .build();
         assert_eq!(request.header("Depth"), Some("1"));
         let doc = well_formed(request.body());
@@ -487,10 +638,10 @@ mod tests {
     fn a_todo_query_with_one_end_open_and_expansion() {
         let request = CalendarQuery::new("/cal/")
             .todos()
-            .after("20060103T000000Z")
-            .expand("20060103T000000Z", "20060105T000000Z")
+            .time_range(time("20060103T000000Z"), None::<UtcDateTime>)
+            .expand(time("20060103T000000Z"), time("20060105T000000Z"))
             // Named here as well as asked by default: it is asked for once, with its expansion.
-            .prop(PropName::CALENDAR_DATA)
+            .property(PropertyName::CALENDAR_DATA)
             .build();
         let doc = well_formed(request.body());
         assert!(
@@ -516,7 +667,7 @@ mod tests {
 
     #[test]
     fn a_calendar_query_without_a_range_or_data() {
-        let request = CalendarQuery::new("/cal/").without_data().build();
+        let request = CalendarQuery::new("/cal/").without_calendar_data().build();
         let doc = well_formed(request.body());
         assert!(
             !doc.descendants()
@@ -533,17 +684,56 @@ mod tests {
     }
 
     #[test]
-    fn dates_are_escaped_into_attributes() {
-        let request = CalendarQuery::new("/cal/").after("a\"b<c'd").build();
+    fn a_range_with_no_ends_is_no_range() {
+        let request = CalendarQuery::new("/cal/")
+            .time_range(time("20060103T000000Z"), time("20060104T000000Z"))
+            .time_range(None::<UtcDateTime>, None::<UtcDateTime>)
+            .build();
+        assert!(!request.body().contains("time-range"));
+        let before = CalendarQuery::new("/cal/")
+            .time_range(None::<UtcDateTime>, time("20060104T000000Z"))
+            .build();
+        let doc = well_formed(before.body());
+        assert_eq!(attr(&doc, ns::CALDAV, "time-range", "start"), None);
         assert_eq!(
-            attr(
-                &well_formed(request.body()),
-                ns::CALDAV,
-                "time-range",
-                "start"
-            ),
-            Some("a\"b<c'd")
+            attr(&doc, ns::CALDAV, "time-range", "end"),
+            Some("20060104T000000Z")
         );
+    }
+
+    #[test]
+    fn times_are_checked_when_they_are_made() {
+        let t = UtcDateTime::new(2006, 1, 4, 23, 59, 60).unwrap();
+        assert_eq!(t.to_string(), "20060104T235960Z");
+        assert_eq!((t.year(), t.month(), t.day()), (2006, 1, 4));
+        assert_eq!((t.hour(), t.minute(), t.second()), (23, 59, 60));
+        assert!(time("20060104T000000Z") < time("20060104T000001Z"));
+        assert!(UtcDateTime::new(2024, 2, 29, 0, 0, 0).is_ok());
+        for bad in [
+            "",
+            "20060104",
+            "20060104T000000",
+            "20060104t000000Z",
+            "2006-01-04T00:00:00Z",
+            "+0060104T000000Z",
+            "20061304T000000Z",
+            "20060001T000000Z",
+            "20060230T000000Z",
+            "20230229T000000Z",
+            "19000229T000000Z",
+            "20060104T240000Z",
+            "20060104T006000Z",
+            "20060104T000061Z",
+            "2006010\u{e9}T000000Z",
+        ] {
+            assert_eq!(
+                bad.parse::<UtcDateTime>(),
+                Err(Error::InvalidDateTime(bad.to_owned())),
+                "{bad}"
+            );
+        }
+        assert!(UtcDateTime::new(2006, 0, 1, 0, 0, 0).is_err());
+        assert!(UtcDateTime::new(10_000, 1, 1, 0, 0, 0).is_err());
     }
 
     #[test]
@@ -592,12 +782,15 @@ mod tests {
           </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
         );
         assert!(props.is_calendar());
-        assert_eq!(props.resource, [Resource::Collection, Resource::Calendar]);
+        assert_eq!(
+            props.resource_types,
+            [ResourceType::Collection, ResourceType::Calendar]
+        );
         assert_eq!(props.display_name.as_deref(), Some("Work"));
         assert_eq!(props.description.as_deref(), Some("Meetings"));
         assert_eq!(props.color.as_deref(), Some("#FF5800FF"));
         assert_eq!(props.ctag.as_deref(), Some("ctag-7"));
-        assert_eq!(props.sync_token.as_deref(), Some("s-1"));
+        assert_eq!(props.sync_token, Some(SyncToken::from("s-1")));
         assert_eq!(props.supported_components, ["VEVENT", "VTODO"]);
         assert!(props.supports(Component::Todo));
         assert!(!props.supports(Component::Journal));
@@ -620,7 +813,7 @@ mod tests {
         assert_eq!(props.schedule_inbox.as_deref(), Some("/cal/me/inbox/"));
         assert_eq!(props.schedule_outbox.as_deref(), Some("/cal/me/outbox/"));
         // No component set given: every kind is taken.
-        assert!(props.supported_components.is_empty());
+        assert_eq!(props.supported_components, Vec::<String>::new());
         assert!(props.supports(Component::Event));
     }
 
@@ -643,9 +836,13 @@ mod tests {
             Component::Journal,
             Component::FreeBusy,
         ] {
-            assert_eq!(Component::from_name(component.as_str()), Some(component));
+            assert_eq!(component.as_str().parse::<Component>(), Ok(component));
+            assert_eq!(component.to_string(), component.as_str());
         }
-        assert_eq!(Component::from_name("vtodo"), Some(Component::Todo));
-        assert_eq!(Component::from_name("VAVAILABILITY"), None);
+        assert_eq!(" vtodo ".parse::<Component>(), Ok(Component::Todo));
+        assert_eq!(
+            "VAVAILABILITY".parse::<Component>(),
+            Err(Error::UnknownComponent("VAVAILABILITY".into()))
+        );
     }
 }

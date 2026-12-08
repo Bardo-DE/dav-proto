@@ -3,8 +3,9 @@ use std::fmt;
 /// An entity tag, quotes and `W/` prefix included, as the server wrote it.
 ///
 /// Servers use etags to say whether a resource has changed. Send one back in `If-Match` to
-/// replace a resource only if nobody else changed it first.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+/// replace a resource only if nobody else changed it first. Tags have no order: they can be
+/// compared for equality and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct ETag(String);
 
 impl ETag {

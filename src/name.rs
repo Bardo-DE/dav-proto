@@ -23,27 +23,27 @@ pub mod ns {
 /// They print and parse in Clark notation, `{namespace}local`.
 ///
 /// ```
-/// use dav_proto::{PropName, ns};
+/// use dav_proto::{PropertyName, ns};
 ///
-/// let name: PropName = "{DAV:}getetag".parse().unwrap();
-/// assert_eq!(name, PropName::GETETAG);
+/// let name: PropertyName = "{DAV:}getetag".parse().unwrap();
+/// assert_eq!(name, PropertyName::GETETAG);
 /// assert_eq!(name.namespace(), ns::DAV);
 /// assert_eq!(name.to_string(), "{DAV:}getetag");
 ///
-/// let custom = PropName::new("urn:example:ns", "colour");
+/// let custom = PropertyName::new("urn:example:ns", "colour");
 /// assert_eq!(custom.local(), "colour");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PropName {
+pub struct PropertyName {
     namespace: Cow<'static, str>,
     local: Cow<'static, str>,
 }
 
-impl PropName {
+impl PropertyName {
     /// A name from static strings, usable in a `const`.
     #[must_use]
     pub const fn from_static(namespace: &'static str, local: &'static str) -> Self {
-        PropName {
+        PropertyName {
             namespace: Cow::Borrowed(namespace),
             local: Cow::Borrowed(local),
         }
@@ -55,7 +55,7 @@ impl PropName {
         namespace: impl Into<Cow<'static, str>>,
         local: impl Into<Cow<'static, str>>,
     ) -> Self {
-        PropName {
+        PropertyName {
             namespace: namespace.into(),
             local: local.into(),
         }
@@ -79,7 +79,7 @@ impl PropName {
     }
 }
 
-impl fmt::Display for PropName {
+impl fmt::Display for PropertyName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.namespace.is_empty() {
             f.write_str(&self.local)
@@ -89,7 +89,7 @@ impl fmt::Display for PropName {
     }
 }
 
-impl FromStr for PropName {
+impl FromStr for PropertyName {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self, Error> {
@@ -101,16 +101,16 @@ impl FromStr for PropName {
         if local.is_empty() || local.contains(['{', '}']) {
             return Err(invalid());
         }
-        Ok(PropName::new(namespace.to_owned(), local.to_owned()))
+        Ok(PropertyName::new(namespace.to_owned(), local.to_owned()))
     }
 }
 
 macro_rules! names {
     ($($(#[$doc:meta])* $name:ident = ($namespace:expr, $local:literal);)*) => {
-        impl PropName {
+        impl PropertyName {
             $(
                 $(#[$doc])*
-                pub const $name: PropName = PropName::from_static($namespace, $local);
+                pub const $name: PropertyName = PropertyName::from_static($namespace, $local);
             )*
         }
     };
@@ -150,11 +150,11 @@ names! {
     /// `schedule-outbox-URL` of a principal (RFC 6638).
     SCHEDULE_OUTBOX_URL = (ns::CALDAV, "schedule-outbox-URL");
     /// `addressbook-home-set`: where a principal's address books live.
-    ADDRESSBOOK_HOME_SET = (ns::CARDDAV, "addressbook-home-set");
+    ADDRESS_BOOK_HOME_SET = (ns::CARDDAV, "addressbook-home-set");
     /// `address-data`: a card's vCard text.
     ADDRESS_DATA = (ns::CARDDAV, "address-data");
     /// `addressbook-description`.
-    ADDRESSBOOK_DESCRIPTION = (ns::CARDDAV, "addressbook-description");
+    ADDRESS_BOOK_DESCRIPTION = (ns::CARDDAV, "addressbook-description");
     /// Apple's `calendar-color`, which Nextcloud, iCloud and Radicale all serve.
     CALENDAR_COLOR = (ns::APPLE_ICAL, "calendar-color");
     /// `getctag`, a collection tag that changes when anything in the collection does.
@@ -168,22 +168,22 @@ mod tests {
     #[test]
     fn clark_notation_round_trips() {
         for name in [
-            PropName::GETETAG,
-            PropName::ADDRESSBOOK_HOME_SET,
-            PropName::CALENDAR_COLOR,
-            PropName::new("", "plain"),
+            PropertyName::GETETAG,
+            PropertyName::ADDRESS_BOOK_HOME_SET,
+            PropertyName::CALENDAR_COLOR,
+            PropertyName::new("", "plain"),
         ] {
-            assert_eq!(name.to_string().parse::<PropName>(), Ok(name));
+            assert_eq!(name.to_string().parse::<PropertyName>(), Ok(name));
         }
-        assert_eq!(PropName::GETETAG.to_string(), "{DAV:}getetag");
-        assert_eq!(PropName::new("", "plain").to_string(), "plain");
+        assert_eq!(PropertyName::GETETAG.to_string(), "{DAV:}getetag");
+        assert_eq!(PropertyName::new("", "plain").to_string(), "plain");
     }
 
     #[test]
     fn bad_names_are_refused() {
         for text in ["", "{DAV:}", "{DAV:getetag", "{a}{b}c", "a}b"] {
             assert_eq!(
-                text.parse::<PropName>(),
+                text.parse::<PropertyName>(),
                 Err(Error::InvalidName(text.to_owned())),
                 "{text}"
             );
@@ -192,8 +192,8 @@ mod tests {
 
     #[test]
     fn names_order_and_hash_by_content() {
-        let borrowed = PropName::from_static("DAV:", "x");
-        let owned = PropName::new(String::from("DAV:"), String::from("x"));
+        let borrowed = PropertyName::from_static("DAV:", "x");
+        let owned = PropertyName::new(String::from("DAV:"), String::from("x"));
         assert_eq!(borrowed, owned);
         let set: std::collections::HashSet<_> = [borrowed, owned].into_iter().collect();
         assert_eq!(set.len(), 1);

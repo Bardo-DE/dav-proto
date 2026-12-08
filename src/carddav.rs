@@ -2,8 +2,9 @@
 //! address book's properties.
 
 use crate::xml::{HEAD, XML_TYPE, asked, escape, push_unique};
-use crate::{Depth, ETag, PropName, Request, Resource, Response, ns};
-use std::fmt::Write as _;
+use crate::{Depth, ETag, Error, PropertyName, Request, ResourceType, Response, SyncToken, ns};
+use std::fmt::{self, Write as _};
+use std::str::FromStr;
 
 /// The `CardDAV` properties of one [`Response`], as far as the server returned them.
 ///
@@ -19,20 +20,20 @@ use std::fmt::Write as _;
 ///   </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
 /// </d:multistatus>"#;
 /// let reply: Multistatus = body.parse()?;
-/// let props = carddav::Props::of(&reply.responses()[0]);
+/// let props = carddav::AddressBookProperties::from(&reply.responses()[0]);
 /// assert!(props.is_address_book());
 /// assert_eq!(props.display_name.as_deref(), Some("Friends"));
 /// # Ok::<(), dav_proto::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
-pub struct Props {
+pub struct AddressBookProperties {
     /// The kinds named in `resourcetype`.
-    pub resource: Vec<Resource>,
+    pub resource_types: Vec<ResourceType>,
     /// `current-user-principal`: the principal's href.
     pub current_user_principal: Option<String>,
     /// `addressbook-home-set`: the collections that hold the principal's address books.
-    pub addressbook_home_set: Vec<String>,
+    pub address_book_home_set: Vec<String>,
     /// `displayname`.
     pub display_name: Option<String>,
     /// `addressbook-description`.
@@ -40,44 +41,39 @@ pub struct Props {
     /// `getetag`.
     pub etag: Option<ETag>,
     /// `sync-token` of the collection.
-    pub sync_token: Option<String>,
+    pub sync_token: Option<SyncToken>,
     /// `address-data`: the card as vCard text.
     pub address_data: Option<String>,
 }
 
-impl Props {
+impl From<&Response> for AddressBookProperties {
     /// The properties `response` returned with a 2xx status.
-    #[must_use]
-    pub fn of(response: &Response) -> Self {
-        let text = |name: &PropName| response.value(name).map(str::to_owned);
-        Props {
-            resource: response.resources(),
+    fn from(response: &Response) -> Self {
+        let text = |name: &PropertyName| response.value(name).map(str::to_owned);
+        AddressBookProperties {
+            resource_types: response.resource_types(),
             current_user_principal: response
-                .first_href(&PropName::CURRENT_USER_PRINCIPAL)
+                .first_href(&PropertyName::CURRENT_USER_PRINCIPAL)
                 .map(str::to_owned),
-            addressbook_home_set: response
-                .hrefs(&PropName::ADDRESSBOOK_HOME_SET)
+            address_book_home_set: response
+                .hrefs(&PropertyName::ADDRESS_BOOK_HOME_SET)
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
-            display_name: text(&PropName::DISPLAYNAME),
-            description: text(&PropName::ADDRESSBOOK_DESCRIPTION),
-            etag: response.value(&PropName::GETETAG).map(ETag::from),
-            sync_token: text(&PropName::SYNC_TOKEN),
-            address_data: text(&PropName::ADDRESS_DATA),
+            display_name: text(&PropertyName::DISPLAYNAME),
+            description: text(&PropertyName::ADDRESS_BOOK_DESCRIPTION),
+            etag: response.value(&PropertyName::GETETAG).map(ETag::from),
+            sync_token: text(&PropertyName::SYNC_TOKEN).map(SyncToken::from),
+            address_data: text(&PropertyName::ADDRESS_DATA),
         }
-    }
-
-    /// Whether the resource is an address book.
-    #[must_use]
-    pub fn is_address_book(&self) -> bool {
-        self.resource.contains(&Resource::AddressBook)
     }
 }
 
-impl From<&Response> for Props {
-    fn from(response: &Response) -> Self {
-        Props::of(response)
+impl AddressBookProperties {
+    /// Whether the resource is an address book.
+    #[must_use]
+    pub fn is_address_book(&self) -> bool {
+        self.resource_types.contains(&ResourceType::AddressBook)
     }
 }
 
@@ -105,6 +101,40 @@ impl Collation {
     }
 }
 
+impl fmt::Display for Collation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Collation {
+    type Err = Error;
+
+    /// Reads a collation identifier, whatever its case. One this crate has no name for is
+    /// [`Error::UnknownCollation`].
+    fn from_str(name: &str) -> Result<Self, Error> {
+        const ALL: [Collation; 3] = [
+            Collation::UnicodeCasemap,
+            Collation::AsciiCasemap,
+            Collation::Octet,
+        ];
+        ALL.into_iter()
+            .find(|c| c.as_str().eq_ignore_ascii_case(name.trim()))
+            .ok_or_else(|| Error::UnknownCollation(name.to_owned()))
+    }
+}
+
+/// Whether a card must meet any or all of an [`AddressBookQuery`]'s filters (the `test`
+/// attribute of RFC 6352 section 10.5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Test {
+    /// A card matches when any filter does.
+    #[default]
+    AnyOf,
+    /// A card matches only when every filter does.
+    AllOf,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchType {
     Equals,
@@ -124,7 +154,7 @@ impl MatchType {
     }
 }
 
-/// A text comparison for [`AddressbookQuery::filter`].
+/// A text comparison for [`AddressBookQuery::filter`].
 ///
 /// ```
 /// use dav_proto::carddav::TextMatch;
@@ -198,13 +228,13 @@ enum Data {
 /// the cards whose properties match.
 ///
 /// Each match comes back with its `getetag` and its `address-data`. With no
-/// [`filter`](AddressbookQuery::filter), every card matches. A server that cut the result
+/// [`filter`](AddressBookQuery::filter), every card matches. A server that cut the result
 /// short says so with a 507 response for the collection in the reply.
 ///
 /// ```
-/// use dav_proto::carddav::{AddressbookQuery, TextMatch};
+/// use dav_proto::carddav::{AddressBookQuery, TextMatch};
 ///
-/// let request = AddressbookQuery::new("/dav/book/")
+/// let request = AddressBookQuery::new("/dav/book/")
 ///     .filter("FN", TextMatch::contains("lovelace"))
 ///     .filter("EMAIL", TextMatch::contains("lovelace"))
 ///     .limit(20)
@@ -214,21 +244,21 @@ enum Data {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
-pub struct AddressbookQuery {
-    path: String,
-    all_of: bool,
+pub struct AddressBookQuery {
+    uri: String,
+    test: Test,
     filters: Vec<(String, TextMatch)>,
     data: Data,
-    props: Vec<PropName>,
+    props: Vec<PropertyName>,
     limit: Option<u32>,
 }
 
-impl AddressbookQuery {
-    /// A query of the address book at `path`.
-    pub fn new(path: impl Into<String>) -> Self {
-        AddressbookQuery {
-            path: path.into(),
-            all_of: false,
+impl AddressBookQuery {
+    /// A query of the address book at `uri`.
+    pub fn new(uri: impl Into<String>) -> Self {
+        AddressBookQuery {
+            uri: uri.into(),
+            test: Test::AnyOf,
             filters: Vec::new(),
             data: Data::Full,
             props: Vec::new(),
@@ -236,15 +266,10 @@ impl AddressbookQuery {
         }
     }
 
-    /// Matches a card when any filter does. This is the default.
-    pub fn any_of(mut self) -> Self {
-        self.all_of = false;
-        self
-    }
-
-    /// Matches a card only when every filter does.
-    pub fn all_of(mut self) -> Self {
-        self.all_of = true;
+    /// Sets whether a card must meet any or all of the filters. The default is
+    /// [`Test::AnyOf`].
+    pub fn test(mut self, test: Test) -> Self {
+        self.test = test;
         self
     }
 
@@ -255,19 +280,19 @@ impl AddressbookQuery {
     }
 
     /// Returns only these vCard properties of each card; the server leaves out the rest.
-    pub fn only<S: Into<String>>(mut self, vcard_props: impl IntoIterator<Item = S>) -> Self {
+    pub fn returning<S: Into<String>>(mut self, vcard_props: impl IntoIterator<Item = S>) -> Self {
         self.data = Data::Only(vcard_props.into_iter().map(Into::into).collect());
         self
     }
 
     /// Returns the etags alone, without `address-data`.
-    pub fn without_data(mut self) -> Self {
+    pub fn without_address_data(mut self) -> Self {
         self.data = Data::Omit;
         self
     }
 
     /// Asks for one more property of each match.
-    pub fn prop(mut self, name: PropName) -> Self {
+    pub fn property(mut self, name: PropertyName) -> Self {
         push_unique(&mut self.props, name);
         self
     }
@@ -280,9 +305,9 @@ impl AddressbookQuery {
 
     /// Builds the request.
     pub fn build(self) -> Request {
-        let mut wanted = vec![PropName::GETETAG];
+        let mut wanted = vec![PropertyName::GETETAG];
         for name in self.props {
-            if name != PropName::ADDRESS_DATA {
+            if name != PropertyName::ADDRESS_DATA {
                 push_unique(&mut wanted, name);
             }
         }
@@ -298,7 +323,10 @@ impl AddressbookQuery {
                 props.push_str("</c:address-data>");
             }
         }
-        let test = if self.all_of { "allof" } else { "anyof" };
+        let test = match self.test {
+            Test::AnyOf => "anyof",
+            Test::AllOf => "allof",
+        };
         let mut filters = String::new();
         for (name, text) in &self.filters {
             let negate = if text.negate {
@@ -324,12 +352,12 @@ impl AddressbookQuery {
             ns::DAV,
             ns::CARDDAV
         );
-        Request::xml("REPORT", self.path, Some(Depth::One), body)
+        Request::xml("REPORT", self.uri, Some(Depth::One), body)
     }
 }
 
-impl From<AddressbookQuery> for Request {
-    fn from(builder: AddressbookQuery) -> Self {
+impl From<AddressBookQuery> for Request {
+    fn from(builder: AddressBookQuery) -> Self {
         builder.build()
     }
 }
@@ -338,26 +366,26 @@ impl From<AddressbookQuery> for Request {
 /// address book.
 ///
 /// ```
-/// use dav_proto::carddav::MakeAddressBook;
+/// use dav_proto::carddav::CreateAddressBook;
 ///
-/// let request = MakeAddressBook::new("/dav/books/friends/")
+/// let request = CreateAddressBook::new("/dav/books/friends/")
 ///     .display_name("Friends")
 ///     .build();
 /// assert_eq!(request.method(), "MKCOL");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
-pub struct MakeAddressBook {
-    path: String,
+pub struct CreateAddressBook {
+    uri: String,
     display_name: Option<String>,
     description: Option<String>,
 }
 
-impl MakeAddressBook {
-    /// A new address book at `path`.
-    pub fn new(path: impl Into<String>) -> Self {
-        MakeAddressBook {
-            path: path.into(),
+impl CreateAddressBook {
+    /// A new address book at `uri`.
+    pub fn new(uri: impl Into<String>) -> Self {
+        CreateAddressBook {
+            uri: uri.into(),
             display_name: None,
             description: None,
         }
@@ -394,14 +422,14 @@ impl MakeAddressBook {
             ns::DAV,
             ns::CARDDAV
         );
-        Request::new("MKCOL", self.path)
+        Request::new("MKCOL", self.uri)
             .with_header("Content-Type", XML_TYPE)
             .with_body(body)
     }
 }
 
-impl From<MakeAddressBook> for Request {
-    fn from(builder: MakeAddressBook) -> Self {
+impl From<CreateAddressBook> for Request {
+    fn from(builder: CreateAddressBook) -> Self {
         builder.build()
     }
 }
@@ -421,8 +449,8 @@ mod tests {
             .and_then(|n| n.attribute(attribute))
     }
 
-    fn props_of(xml: &str) -> Props {
-        Props::of(&xml.parse::<Multistatus>().unwrap().responses()[0])
+    fn props_of(xml: &str) -> AddressBookProperties {
+        AddressBookProperties::from(&xml.parse::<Multistatus>().unwrap().responses()[0])
     }
 
     #[test]
@@ -444,18 +472,21 @@ mod tests {
           <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
         );
         assert_eq!(props.display_name.as_deref(), Some("Friends"));
-        assert_eq!(props.sync_token.as_deref(), Some("s-1"));
-        assert_eq!(props.resource, [Resource::Collection, Resource::Principal]);
+        assert_eq!(props.sync_token, Some(SyncToken::from("s-1")));
+        assert_eq!(
+            props.resource_types,
+            [ResourceType::Collection, ResourceType::Principal]
+        );
         assert!(!props.is_address_book());
     }
 
     #[test]
-    fn an_addressbook_query_matches_text_in_properties() {
+    fn an_address_book_query_matches_text_in_properties() {
         // RFC 6352 section 8.6.4: FN or EMAIL contains the text.
-        let request = AddressbookQuery::new("/book/")
+        let request = AddressBookQuery::new("/book/")
             .filter("FN", TextMatch::contains("daboo"))
             .filter("EMAIL", TextMatch::contains("daboo"))
-            .only(["VERSION", "UID", "FN", "EMAIL"])
+            .returning(["VERSION", "UID", "FN", "EMAIL"])
             .build();
         assert_eq!(request.header("Depth"), Some("1"));
         let doc = well_formed(request.body());
@@ -493,15 +524,15 @@ mod tests {
 
     #[test]
     fn a_negated_match_a_collation_and_a_limit() {
-        let request = AddressbookQuery::new("/book/")
-            .all_of()
+        let request = AddressBookQuery::new("/book/")
+            .test(Test::AllOf)
             .filter(
                 "NICKNAME",
                 TextMatch::starts_with("m&e")
                     .collation(Collation::Octet)
                     .negated(),
             )
-            .without_data()
+            .without_address_data()
             .limit(2)
             .build();
         let doc = well_formed(request.body());
@@ -527,7 +558,7 @@ mod tests {
 
     #[test]
     fn a_query_with_no_filters_matches_every_card() {
-        let request = AddressbookQuery::new("/book/").build();
+        let request = AddressBookQuery::new("/book/").build();
         let doc = well_formed(request.body());
         assert!(
             doc.descendants()
@@ -545,7 +576,7 @@ mod tests {
 
     #[test]
     fn an_extended_mkcol_makes_an_address_book() {
-        let request = MakeAddressBook::new("/home/lisa/addressbook/")
+        let request = CreateAddressBook::new("/home/lisa/addressbook/")
             .display_name("Lisa's & Co <Contacts>")
             .description("My primary address book.")
             .build();
@@ -578,7 +609,7 @@ mod tests {
             text(ns::CARDDAV, "addressbook-description"),
             Some("My primary address book.")
         );
-        let bare = MakeAddressBook::new("/b/").build();
+        let bare = CreateAddressBook::new("/b/").build();
         assert!(
             !well_formed(bare.body())
                 .descendants()

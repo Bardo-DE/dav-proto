@@ -6,17 +6,17 @@ rust-version = "1.88"
 description = "Sans-I/O WebDAV, CalDAV and CardDAV: build requests, read multistatus replies, sync collections and discover accounts, with any HTTP client."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Bardo-DE/dav-proto"
-documentation = "https://docs.rs/dav-proto"
 readme = "README.md"
 keywords = ["webdav", "caldav", "carddav", "sans-io", "multistatus"]
 categories = ["parser-implementations", "network-programming", "web-programming"]
 include = ["src/**", "examples/**", "LICENSE-*", "README.md", "CHANGELOG.md", "Cargo.toml"]
 
 [features]
-# `TryFrom<Request>` for `http::Request<String>`, and `Written` and `Outcome` from `http` replies.
+# `TryFrom<Request>` for `http::Request<String>`, and `WriteResponse` from `http` replies.
 http = ["dep:http"]
-# The discovery walk (principal, home sets, collections) as a state machine.
-discover = ["http"]
+# Discovery (principal, home sets, collections) as a state machine. Makes `http::Uri` part of
+# the public API.
+discovery = ["http"]
 
 [dependencies]
 roxmltree = "0.21"
@@ -25,6 +25,7 @@ http = { version = "1", optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
 unsafe_code = "forbid"

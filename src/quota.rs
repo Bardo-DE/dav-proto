@@ -1,9 +1,9 @@
-use crate::{Error, Multistatus, PropName};
+use crate::{Error, Multistatus, PropertyName};
 use std::str::FromStr;
 
 /// A collection's quota (RFC 4331).
 ///
-/// Ask for [`PropName::QUOTA_USED_BYTES`] and [`PropName::QUOTA_AVAILABLE_BYTES`] with a
+/// Ask for [`PropertyName::QUOTA_USED_BYTES`] and [`PropertyName::QUOTA_AVAILABLE_BYTES`] with a
 /// [`Propfind`](crate::Propfind), then read the reply. A field is `None` when the server did
 /// not give it.
 ///
@@ -21,6 +21,7 @@ use std::str::FromStr;
 /// # Ok::<(), dav_proto::Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub struct Quota {
     /// `quota-used-bytes`.
     pub used: Option<u64>,
@@ -31,10 +32,10 @@ pub struct Quota {
 impl From<&Multistatus> for Quota {
     /// Reads the quota the first response reports.
     fn from(reply: &Multistatus) -> Self {
-        let number = |name: &PropName| reply.first_value(name).and_then(|v| v.parse().ok());
+        let number = |name: &PropertyName| reply.first_value(name).and_then(|v| v.parse().ok());
         Quota {
-            used: number(&PropName::QUOTA_USED_BYTES),
-            available: number(&PropName::QUOTA_AVAILABLE_BYTES),
+            used: number(&PropertyName::QUOTA_USED_BYTES),
+            available: number(&PropertyName::QUOTA_AVAILABLE_BYTES),
         }
     }
 }
@@ -46,3 +47,5 @@ impl FromStr for Quota {
         Ok(Quota::from(&body.parse::<Multistatus>()?))
     }
 }
+
+crate::xml::reads_bytes!(Quota);

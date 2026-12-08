@@ -10,8 +10,8 @@ WebDAV, CalDAV and CardDAV without the I/O: build requests, read replies, and se
 any HTTP client.
 
 This crate never opens a socket. Builders such as `Propfind` or `Put` give you a `Request`
-(method, path, headers, body), and types such as `Multistatus` and `SyncReport` read the reply
-text. That keeps it usable with `reqwest`, `ureq`, `hyper`, or a test double.
+(method, URI, headers, body), and types such as `Multistatus` and `SyncReport` read the reply.
+That keeps it usable with `reqwest`, `ureq`, `hyper`, or a test double.
 
 ```toml
 [dependencies]
@@ -24,59 +24,63 @@ Ask an address book what changed since the last sync, using `reqwest` (with this
 feature):
 
 ```rust,ignore
-use dav_proto::{PropName, SyncCollection, SyncReport};
+use dav_proto::{PropertyName, SyncCollection, SyncReport};
 
 let request = SyncCollection::new("https://dav.example.com/books/ada/")
     .token(saved_token)
-    .prop(PropName::GETETAG)
+    .property(PropertyName::GETETAG)
     .build();
 
 let request = http::Request::try_from(request)?;
 let response = reqwest::blocking::Client::new()
     .execute(request.try_into()?)?; // add your credentials here
-let report: SyncReport = response.text()?.parse()?;
+let report = SyncReport::from_bytes(&response.bytes()?)?;
 ```
 
 The same round trip with no client at all, on a canned reply:
 
 ```rust
-use dav_proto::{PropName, SyncChange, SyncCollection, SyncEnd, SyncReport};
+use dav_proto::{PropertyName, SyncChange, SyncCollection, SyncEnd, SyncReport};
 
-// 1. Build the request.
-let request = SyncCollection::new("/books/ada/")
-    .token("tok-1")
-    .prop(PropName::GETETAG)
-    .build();
-assert_eq!(request.method(), "REPORT");
-assert_eq!(request.header("Depth"), Some("0"));
+fn main() -> Result<(), dav_proto::Error> {
+    // 1. Build the request.
+    let request = SyncCollection::new("/books/ada/")
+        .token("tok-1")
+        .property(PropertyName::GETETAG)
+        .build();
+    assert_eq!(request.method(), "REPORT");
+    assert_eq!(request.header("Depth"), Some("0"));
 
-// 2. Send `request.method()`, `request.path()`, `request.headers()` and
-//    `request.body()` with your HTTP client. It answers `207` with a body like this:
-let body = r#"<d:multistatus xmlns:d="DAV:">
-  <d:response>
-    <d:href>/books/ada/lovelace.vcf</d:href>
-    <d:propstat>
-      <d:prop><d:getetag>"e2"</d:getetag></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/books/ada/babbage.vcf</d:href>
-    <d:status>HTTP/1.1 404 Not Found</d:status>
-  </d:response>
-  <d:sync-token>tok-2</d:sync-token>
-</d:multistatus>"#;
+    // 2. Send `request.method()`, `request.uri()`, `request.headers()` and
+    //    `request.body()` with your HTTP client. It answers `207` with a body like this:
+    let body = r#"<d:multistatus xmlns:d="DAV:">
+      <d:response>
+        <d:href>/books/ada/lovelace.vcf</d:href>
+        <d:propstat>
+          <d:prop><d:getetag>"e2"</d:getetag></d:prop>
+          <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+      </d:response>
+      <d:response>
+        <d:href>/books/ada/babbage.vcf</d:href>
+        <d:status>HTTP/1.1 404 Not Found</d:status>
+      </d:response>
+      <d:sync-token>tok-2</d:sync-token>
+    </d:multistatus>"#;
 
-// 3. Read the reply.
-let report: SyncReport = body.parse()?;
-for change in &report.changes {
-    match change {
-        SyncChange::Changed { href, etag } => println!("fetch {href} ({etag:?})"),
-        SyncChange::Removed { href } => println!("delete {href}"),
+    // 3. Read the reply.
+    let report: SyncReport = body.parse()?;
+    for change in &report.changes {
+        match change {
+            SyncChange::Changed { href, etag } => println!("fetch {href} ({etag:?})"),
+            SyncChange::Removed { href } => println!("delete {href}"),
+            SyncChange::Unreadable { href, status } => println!("retry {href} later ({status})"),
+            _ => {}
+        }
     }
+    assert_eq!(report.end, SyncEnd::Complete("tok-2".into()));
+    Ok(())
 }
-assert_eq!(report.end, SyncEnd::Complete("tok-2".into()));
-# Ok::<(), dav_proto::Error>(())
 ```
 
 Two runnable examples, with canned replies and no network:
@@ -89,17 +93,18 @@ Two runnable examples, with canned replies and no network:
 | Read properties | `Propfind` |
 | List what changed since last time | `SyncCollection`, read with `SyncReport` |
 | Fetch named cards or events | `Multiget` |
-| Search a calendar or address book | `caldav::CalendarQuery`, `carddav::AddressbookQuery` |
-| Create, replace or delete | `Put`, `Delete`, read with `Written` |
-| Make a calendar or address book | `caldav::MakeCalendar`, `carddav::MakeAddressBook` |
+| Search a calendar or address book | `caldav::CalendarQuery`, `carddav::AddressBookQuery` |
+| Create, replace or delete | `Put`, `Delete`, read with `WriteResponse` and `WriteStatus` |
+| Make a calendar or address book | `caldav::MakeCalendar`, `carddav::CreateAddressBook` |
 | Read any `207` reply | `Multistatus` |
-| Read calendar or address book properties | `caldav::Props`, `carddav::Props` |
-| Learn why a request was refused | `DavError` |
+| Read calendar or address book properties | `caldav::CalendarProperties`, `carddav::AddressBookProperties` |
+| Learn why a request was refused | `ErrorBody` |
 | Read a quota | `Quota` |
-| Find an account's calendars and address books | `discover::Walk` (feature `discover`) |
+| Find an account's calendars and address books | `discovery::Discovery` (feature `discovery`) |
 
-Property names are `PropName` values, with constants for the common ones (`PropName::GETETAG`)
-and the namespaces in `ns`.
+Property names are `PropertyName` values, with constants for the common ones
+(`PropertyName::GETETAG`) and the namespaces in `ns`. Replies are read from text with
+`str::parse`, or from the bytes your client gives you with `from_bytes`.
 
 ## Good to know
 
@@ -108,19 +113,23 @@ and the namespaces in `ns`.
   A property carries the status of its `propstat`, so one the server could not return is
   marked, not lost.
 - **Safe writes.** A `Put` can be `create_only()` (`If-None-Match: *`) or `if_match(etag)`.
-  When someone got there first the reply is `Outcome::PreconditionFailed` and nothing was
+  When someone got there first the reply is `WriteStatus::PreconditionFailed` and nothing was
   overwritten.
-- **No panics on server input**, no `unsafe`. A document type declaration is refused rather
-  than expanded.
+- **Safe on any server input.** No `unsafe`, and no panics: the library code denies
+  `unwrap`, `expect`, `panic!` and indexing. A document type declaration is refused rather
+  than expanded, and elements nested more than 64 deep are refused, each as `Error::Xml`.
 
 ## Features
 
 | Feature | Default | Adds |
 | --- | --- | --- |
-| `http` | no | `TryFrom<Request>` for `http::Request<String>`, and `Written` and `Outcome` from `http` replies |
-| `discover` | no | the `discover` module (implies `http`) |
+| `http` | no | `TryFrom<Request>` for `http::Request<String>`, and `WriteResponse` from `http` replies |
+| `discovery` | no | the `discovery` module (implies `http`) |
 
-Without features the crate depends on `roxmltree` and `thiserror` only.
+Both are optional and off by default. Without features the crate depends on `roxmltree` and
+`thiserror` only. With `discovery`, `http::Uri` is part of this crate's public API (the
+endpoint you give and every URL discovery finds are `Uri` values), so your `http` version must
+match this crate's `http = "1"`.
 
 ## What is covered
 
@@ -153,8 +162,8 @@ Rust 1.88, tested in CI. Raising it is a minor release.
 
 Licensed under either of
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/Bardo-DE/dav-proto/blob/master/LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](https://github.com/Bardo-DE/dav-proto/blob/master/LICENSE-MIT))
 
 at your option.
 

@@ -1,8 +1,10 @@
 //! The public API a sync client leans on: matching by namespace, the typed `CardDAV` view and
 //! the request bodies.
 
-use dav_proto::carddav::Props;
-use dav_proto::{Multiget, Multistatus, PropName, Propfind, Resource, SyncCollection, ns};
+use dav_proto::carddav::AddressBookProperties;
+use dav_proto::{
+    Multiget, Multistatus, PropertyName, Propfind, ResourceType, SyncCollection, SyncToken, ns,
+};
 
 fn well_formed(xml: &str) -> roxmltree::Document<'_> {
     roxmltree::Document::parse(xml).unwrap_or_else(|e| panic!("{e}: {xml}"))
@@ -42,15 +44,15 @@ fn properties_from_a_failed_propstat_are_left_out() {
         <d:propstat><d:prop><d:getetag>"lie"</d:getetag></d:prop>
           <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
       </d:response></d:multistatus>"#;
-    let props = Props::of(&parse(xml).responses()[0]);
+    let props = AddressBookProperties::from(&parse(xml).responses()[0]);
     assert_eq!(props.display_name.as_deref(), Some("Me"));
     assert_eq!(props.etag, None);
     assert_eq!(
-        props.resource,
+        props.resource_types,
         [
-            Resource::Collection,
-            Resource::AddressBook,
-            Resource::Other(PropName::new("urn:x", "other"))
+            ResourceType::Collection,
+            ResourceType::AddressBook,
+            ResourceType::Other(PropertyName::new("urn:x", "other"))
         ]
     );
     assert!(props.is_address_book());
@@ -66,10 +68,18 @@ fn a_sync_report_carries_its_new_token_and_its_removals() {
       <d:sync-token>http://x.test/sync/2</d:sync-token>
     </d:multistatus>"#;
     let reply = parse(xml);
-    assert_eq!(reply.sync_token(), Some("http://x.test/sync/2"));
-    assert_eq!(Props::of(&reply.responses()[0]).etag.unwrap(), "\"1\"");
-    assert!(!reply.responses()[0].is_gone());
-    assert!(reply.responses()[1].is_gone());
+    assert_eq!(
+        reply.sync_token(),
+        Some(&SyncToken::from("http://x.test/sync/2"))
+    );
+    assert_eq!(
+        AddressBookProperties::from(&reply.responses()[0])
+            .etag
+            .unwrap(),
+        "\"1\""
+    );
+    assert!(!reply.responses()[0].is_not_found());
+    assert!(reply.responses()[1].is_not_found());
 }
 
 #[test]
@@ -99,18 +109,20 @@ fn principal_and_home_hrefs_are_read_from_inside_their_properties() {
         <current-user-principal><href>/principals/me/</href></current-user-principal>
         <c:addressbook-home-set><href>/home/one/</href><href>/home/two/</href></c:addressbook-home-set>
       </prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
-    let props = Props::of(&parse(xml).responses()[0]);
+    let props = AddressBookProperties::from(&parse(xml).responses()[0]);
     assert_eq!(
         props.current_user_principal.as_deref(),
         Some("/principals/me/")
     );
-    assert_eq!(props.addressbook_home_set, ["/home/one/", "/home/two/"]);
+    assert_eq!(props.address_book_home_set, ["/home/one/", "/home/two/"]);
 }
 
 #[test]
 fn address_data_in_cdata_is_read_as_text() {
     let xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:response><d:href>/a</d:href><d:propstat><d:prop><c:address-data><![CDATA[BEGIN:VCARD\r\nFN:A & B\r\nEND:VCARD]]></c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
-    let data = Props::of(&parse(xml).responses()[0]).address_data.unwrap();
+    let data = AddressBookProperties::from(&parse(xml).responses()[0])
+        .address_data
+        .unwrap();
     assert!(data.contains("FN:A & B"), "{data}");
 }
 
@@ -139,7 +151,7 @@ fn hostile_bodies_never_panic() {
     for xml in CASES {
         let _ = xml.parse::<Multistatus>();
         let _ = xml.parse::<dav_proto::SyncReport>();
-        let _ = xml.parse::<dav_proto::DavError>();
+        let _ = xml.parse::<dav_proto::ErrorBody>();
         let _ = xml.parse::<dav_proto::Quota>();
     }
 }
@@ -147,8 +159,8 @@ fn hostile_bodies_never_panic() {
 #[test]
 fn a_propfind_names_each_property_in_its_namespace() {
     let request = Propfind::new("/")
-        .prop(PropName::CURRENT_USER_PRINCIPAL)
-        .prop(PropName::ADDRESSBOOK_HOME_SET)
+        .property(PropertyName::CURRENT_USER_PRINCIPAL)
+        .property(PropertyName::ADDRESS_BOOK_HOME_SET)
         .build();
     let doc = well_formed(request.body());
     let asked: Vec<(Option<&str>, &str)> = doc
@@ -172,7 +184,7 @@ fn a_propfind_names_each_property_in_its_namespace() {
 fn a_sync_token_and_hrefs_are_escaped_into_the_body() {
     let request = SyncCollection::new("/b/")
         .token("http://x.test/sync?a=1&b=<2>")
-        .prop(PropName::GETETAG)
+        .property(PropertyName::GETETAG)
         .build();
     let doc = well_formed(request.body());
     let token = doc
@@ -181,7 +193,7 @@ fn a_sync_token_and_hrefs_are_escaped_into_the_body() {
         .and_then(|n| n.text());
     assert_eq!(token, Some("http://x.test/sync?a=1&b=<2>"));
 
-    let request = Multiget::addressbook("/book/")
+    let request = Multiget::address_book("/book/")
         .hrefs(["/book/a&b.vcf", "/book/c.vcf"])
         .build();
     let doc = well_formed(request.body());
@@ -214,7 +226,57 @@ fn a_sync_token_and_hrefs_are_escaped_into_the_body() {
 
 #[test]
 fn a_first_sync_sends_an_empty_token() {
-    let request = SyncCollection::new("/b/").prop(PropName::GETETAG).build();
+    let request = SyncCollection::new("/b/")
+        .property(PropertyName::GETETAG)
+        .build();
     assert!(request.body().contains("<d:sync-token></d:sync-token>"));
     assert!(request.body().contains("<d:getetag/>"));
+}
+
+#[test]
+fn a_reply_is_read_from_bytes_as_well_as_from_text() {
+    let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/a</d:href></d:response><d:sync-token>t</d:sync-token></d:multistatus>"#;
+    let from_text: Multistatus = xml.parse().unwrap();
+    assert_eq!(Multistatus::from_bytes(xml.as_bytes()).unwrap(), from_text);
+    assert_eq!(
+        Multistatus::try_from(xml.as_bytes()).unwrap(),
+        Multistatus::try_from(xml).unwrap()
+    );
+    let report = dav_proto::SyncReport::from_bytes(xml.as_bytes()).unwrap();
+    assert_eq!(report.token(), Some(&SyncToken::from("t")));
+    let body = br#"<d:error xmlns:d="DAV:"><d:valid-sync-token/></d:error>"#;
+    assert!(
+        dav_proto::ErrorBody::from_bytes(body)
+            .unwrap()
+            .is_invalid_sync_token()
+    );
+    assert!(dav_proto::Quota::from_bytes(xml.as_bytes()).is_ok());
+}
+
+#[test]
+fn bytes_that_are_not_utf8_are_refused_not_guessed_at() {
+    assert!(matches!(
+        Multistatus::from_bytes(&[0x3c, 0xff, 0xfe]),
+        Err(dav_proto::Error::Xml(_))
+    ));
+    assert!(dav_proto::ErrorBody::from_bytes(&[0xff]).is_err());
+}
+
+#[test]
+fn a_document_type_declaration_and_deep_nesting_are_refused() {
+    let dtd =
+        r#"<!DOCTYPE x [<!ENTITY a "aaaa">]><d:multistatus xmlns:d="DAV:">&a;</d:multistatus>"#;
+    assert!(matches!(
+        dtd.parse::<Multistatus>(),
+        Err(dav_proto::Error::Xml(_))
+    ));
+    let deep = format!(
+        r#"<d:multistatus xmlns:d="DAV:">{}{}</d:multistatus>"#,
+        "<x>".repeat(100),
+        "</x>".repeat(100)
+    );
+    let error = deep.parse::<Multistatus>().unwrap_err();
+    assert!(matches!(error, dav_proto::Error::Xml(_)));
+    assert!(std::error::Error::source(&error).is_some());
+    assert!(deep.parse::<dav_proto::ErrorBody>().is_err());
 }

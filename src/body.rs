@@ -5,7 +5,7 @@
 use crate::names::{CALDAV, CARDDAV, DAV, split};
 use std::fmt::Write as _;
 
-const HEAD: &str = r#"<?xml version="1.0" encoding="utf-8"?>"#;
+pub(crate) const HEAD: &str = r#"<?xml version="1.0" encoding="utf-8"?>"#;
 
 /// How deep a PROPFIND goes: the value of its `Depth` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,7 +109,7 @@ pub fn escape(text: &str) -> String {
 /// The elements of a `prop` that asks for `props`. A `DAV:` name uses the root's `d` prefix;
 /// any other gets its own namespace declaration, since names are free-form and there is no
 /// prefix table.
-fn asked(props: &[&str]) -> String {
+pub(crate) fn asked(props: &[&str]) -> String {
     props
         .iter()
         .map(|name| match split(name) {

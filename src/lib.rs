@@ -8,10 +8,20 @@
 //! - [`parse_sync_collection`] reads an RFC 6578 `sync-collection` reply: a 404 response is a
 //!   removal, and a 507 response means the server cut the report short, which is
 //!   [`SyncEnd::Truncated`] with the token to continue from. [`token_expired`] reads the
-//!   `valid-sync-token` precondition of a failed report.
+//!   `valid-sync-token` precondition of a failed report ([`parse_error`] does so for any).
 //! - [`propfind`], [`sync_collection`] and [`multiget`] build the request bodies; the `Depth`
 //!   header and the method are the caller's ([`Depth::as_str`]).
-//! - [`carddav::Props`] is a typed view of one response's `CardDAV` properties.
+//! - [`calendar_query`] and [`addressbook_query`] build the query reports: a calendar's
+//!   components by kind and time range (optionally expanded), an address book's cards by a
+//!   text match on their properties.
+//! - [`carddav::Props`] and [`caldav::Props`] are typed views of one response's `CardDAV` and
+//!   `CalDAV` properties, the latter with Apple's `calendar-color` and `CalendarServer`'s
+//!   `getctag`.
+//! - The [`write`] module builds the writes, as a [`write::Write`] to send: `PUT` of an object
+//!   under a [`Condition`] (create only, or only if its etag is still current), `DELETE`,
+//!   extended `MKCOL` for an address book and `MKCALENDAR`. [`Written::read`] turns the
+//!   status and `ETag` of the reply into an [`Outcome`], and [`parse_error`] reads the
+//!   `DAV:error` body of a refusal into the [`Violation`]s it names.
 //! - [`quota()`] reads RFC 4331 quota from a multistatus.
 //! - With the `http` feature, the `http` module builds the same requests as
 //!   `http::Request<String>`, and `http::bytes` as `http::Request<Vec<u8>>`.
@@ -46,6 +56,7 @@
 #![warn(missing_docs)]
 
 mod body;
+pub mod caldav;
 pub mod carddav;
 #[cfg(feature = "discover")]
 pub mod discover;
@@ -54,13 +65,22 @@ mod error;
 pub mod http;
 mod multistatus;
 pub mod names;
+mod precondition;
+mod query;
 mod quota;
 mod sync;
+pub mod write;
 
 pub use body::{Depth, Multiget, SyncLevel, escape, multiget, propfind, sync_collection};
 pub use error::Error;
 pub use multistatus::{
-    Multistatus, Prop, PropStatus, Response, parse_multistatus, parse_status_line,
+    Element, Multistatus, Prop, PropStatus, Response, parse_multistatus, parse_status_line,
+};
+pub use precondition::{Violation, parse_error};
+pub use query::{
+    AddressData, AddressbookQuery, CalendarData, CalendarQuery, Collation, Expand, FilterTest,
+    MatchType, PropFilter, TextMatch, TimeRange, addressbook_query, calendar_query,
 };
 pub use quota::{Quota, quota};
 pub use sync::{SyncChange, SyncEnd, SyncReply, parse_sync_collection, token_expired};
+pub use write::{Condition, Outcome, Written};

@@ -1,0 +1,38 @@
+<!-- RFC 6352 section 8.6.4: the response of the FN-or-EMAIL addressbook-query example (the XML declaration is left out so this comment can come first). -->
+<D:multistatus xmlns:D="DAV:"
+               xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:response>
+    <D:href>/home/bernard/addressbook/v102.vcf</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"23ba4d-ff11fb"</D:getetag>
+        <C:address-data>BEGIN:VCARD
+VERSION:3.0
+NICKNAME:me
+UID:34222-232@example.com
+FN:David Boo
+EMAIL:daboo@example.com
+END:VCARD
+</C:address-data>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/home/bernard/addressbook/v104.vcf</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"23ba4d-ff11fc"</D:getetag>
+        <C:address-data>BEGIN:VCARD
+VERSION:3.0
+NICKNAME:oliver
+UID:34222-23222@example.com
+FN:Oliver Daboo
+EMAIL:oliver@example.com
+END:VCARD
+</C:address-data>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>

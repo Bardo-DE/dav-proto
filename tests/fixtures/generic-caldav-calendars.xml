@@ -1,0 +1,44 @@
+<!-- Synthetic, not a capture: a calendar home listing as servers that serve Apple's and CalendarServer's properties write it. -->
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ic="http://apple.com/ns/ical/">
+ <d:response>
+  <d:href>/dav/cal/work/</d:href>
+  <d:propstat>
+   <d:prop>
+    <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+    <d:displayname>Work</d:displayname>
+    <c:calendar-description>Meetings and deadlines</c:calendar-description>
+    <ic:calendar-color>#FF5800FF</ic:calendar-color>
+    <cs:getctag>http://example.test/ctag/42</cs:getctag>
+    <d:sync-token>http://example.test/sync/7</d:sync-token>
+    <c:supported-calendar-component-set><c:comp name="VEVENT"/><c:comp name="VTODO"/></c:supported-calendar-component-set>
+   </d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status>
+  </d:propstat>
+  <d:propstat>
+   <d:prop><c:max-resource-size/></d:prop>
+   <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:propstat>
+ </d:response>
+ <d:response>
+  <d:href>/dav/cal/tasks/</d:href>
+  <d:propstat>
+   <d:prop>
+    <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+    <d:displayname>Tasks</d:displayname>
+    <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+   </d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status>
+  </d:propstat>
+  <d:propstat>
+   <d:prop><ic:calendar-color/><cs:getctag/></d:prop>
+   <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:propstat>
+ </d:response>
+ <d:response>
+  <d:href>/dav/cal/inbox/</d:href>
+  <d:propstat>
+   <d:prop><d:resourcetype><d:collection/><c:schedule-inbox/></d:resourcetype></d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status>
+  </d:propstat>
+ </d:response>
+</d:multistatus>

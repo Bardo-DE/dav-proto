@@ -1,0 +1,6 @@
+<!-- RFC 4791 section 7.8.10: the 403 error body for an unsupported filter. The RFC prints it without declaring the D and C prefixes; the declarations are added so that it is well-formed. -->
+<D:error xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <C:supported-filter>
+    <C:prop-filter name="X-ABC-GUID"/>
+  </C:supported-filter>
+</D:error>

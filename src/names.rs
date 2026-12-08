@@ -31,8 +31,29 @@ pub const ADDRESS_DATA: &str = "urn:ietf:params:xml:ns:carddav:address-data";
 /// `calendar-data`, an object's iCalendar text (RFC 4791 section 9.6).
 pub const CALENDAR_DATA: &str = "urn:ietf:params:xml:ns:caldav:calendar-data";
 
+/// `calendar-description` (RFC 4791 section 5.2.1).
+pub const CALENDAR_DESCRIPTION: &str = "urn:ietf:params:xml:ns:caldav:calendar-description";
+/// `supported-calendar-component-set`, the component kinds a calendar takes (RFC 4791 section
+/// 5.2.3).
+pub const SUPPORTED_CALENDAR_COMPONENT_SET: &str =
+    "urn:ietf:params:xml:ns:caldav:supported-calendar-component-set";
+/// `schedule-inbox-URL` of a principal (RFC 6638 section 2.2).
+pub const SCHEDULE_INBOX_URL: &str = "urn:ietf:params:xml:ns:caldav:schedule-inbox-URL";
+/// `schedule-outbox-URL` of a principal (RFC 6638 section 2.1).
+pub const SCHEDULE_OUTBOX_URL: &str = "urn:ietf:params:xml:ns:caldav:schedule-outbox-URL";
+/// `addressbook-description` (RFC 6352 section 6.2.1).
+pub const ADDRESSBOOK_DESCRIPTION: &str = "urn:ietf:params:xml:ns:carddav:addressbook-description";
+
+/// Apple's iCal namespace, where `calendar-color` lives.
+pub const APPLE_ICAL: &str = "http://apple.com/ns/ical/";
+/// The `CalendarServer` namespace, where `getctag` lives.
+pub const CALENDAR_SERVER: &str = "http://calendarserver.org/ns/";
+
 /// Apple's calendar colour property, which Nextcloud, iCloud and Radicale all serve.
 pub const CALENDAR_COLOR: &str = "http://apple.com/ns/ical/calendar-color";
+/// `getctag`, the `CalendarServer` collection tag: it changes when anything in the collection
+/// does, which is how clients without RFC 6578 notice a change cheaply.
+pub const GETCTAG: &str = "http://calendarserver.org/ns/getctag";
 
 /// Splits `ns:local` or `ns/local` at the last separator: the namespace as XML writes it
 /// (`DAV:` keeps its colon, `urn:...:carddav` loses the joining one) and the local name.

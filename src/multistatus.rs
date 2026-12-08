@@ -22,8 +22,35 @@ pub struct Prop {
     /// elements (an `href` child gives its text as written, so a literal space inside it stays),
     /// or the property's own text when it has no element, and none when it has neither.
     pub items: Vec<String>,
+    /// The property's child elements with their attributes, for a property whose meaning is in
+    /// them (`<comp name="VEVENT"/>` in a component set). Empty for a property that holds only
+    /// text, which is in `value`.
+    pub children: Vec<Element>,
     /// The status of the property's `propstat`.
     pub status: PropStatus,
+}
+
+/// One child element of a property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Element {
+    /// The element's name, namespace-qualified (`urn:ietf:params:xml:ns:caldav:comp`).
+    pub name: String,
+    /// Its attributes as (local name, value), in document order. Attributes in a namespace
+    /// (`xml:lang`) are listed by their local name.
+    pub attributes: Vec<(String, String)>,
+    /// Its text, trimmed: for an `href` the href, otherwise every piece of text under it.
+    pub text: String,
+}
+
+impl Element {
+    /// The value of the attribute called `name`.
+    #[must_use]
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// The status of a property group.
@@ -127,7 +154,21 @@ impl Response {
         self.found_prop(name).map(|p| p.items.as_slice())
     }
 
-    fn found_prop(&self, name: &str) -> Option<&Prop> {
+    /// The hrefs inside `name` when the server found it: what a principal or a home set holds.
+    /// A child that is not an href (`DAV:unauthenticated`) is none.
+    pub(crate) fn found_hrefs(&self, name: &str) -> Vec<String> {
+        self.found_items(name)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| !item.starts_with(DAV))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn found_prop(&self, name: &str) -> Option<&Prop> {
         self.props
             .iter()
             .find(|p| p.name == name && p.status == PropStatus::Found)
@@ -154,6 +195,7 @@ fn response(node: Node<'_, '_>) -> Response {
                     name: qualify(p.tag_name().namespace(), p.tag_name().name()),
                     value: items.join(" "),
                     items,
+                    children: children_of(p),
                     status,
                 }
             }));
@@ -174,6 +216,21 @@ fn prop_status(code: u16) -> PropStatus {
         404 => PropStatus::Missing,
         other => PropStatus::Other(other),
     }
+}
+
+/// The child elements of a property, as [`Prop::children`] describes them.
+fn children_of(node: Node<'_, '_>) -> Vec<Element> {
+    node.children()
+        .filter(Node::is_element)
+        .map(|c| Element {
+            name: qualify(c.tag_name().namespace(), c.tag_name().name()),
+            attributes: c
+                .attributes()
+                .map(|a| (a.name().to_owned(), a.value().to_owned()))
+                .collect(),
+            text: text(c),
+        })
+        .collect()
 }
 
 /// A property's entries, as [`Prop::items`] describes them.
@@ -208,7 +265,7 @@ fn children<'a, 'input: 'a>(
 }
 
 /// Every piece of text under `node`, joined (CDATA included) and trimmed.
-fn text(node: Node<'_, '_>) -> String {
+pub(crate) fn text(node: Node<'_, '_>) -> String {
     node.descendants()
         .filter(Node::is_text)
         .filter_map(|n| n.text())
@@ -244,6 +301,43 @@ mod tests {
         assert_eq!(
             r.found("DAV:resourcetype"),
             Some("DAV:collection urn:ietf:params:xml:ns:carddav:addressbook urn:x:other")
+        );
+    }
+
+    #[test]
+    fn a_property_keeps_its_child_elements_with_their_attributes() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+          <d:response><d:href>/c/</d:href><d:propstat><d:prop>
+            <c:supported-calendar-component-set><c:comp name="VEVENT"/><c:comp name="VTODO" x="1"/></c:supported-calendar-component-set>
+            <c:schedule-inbox-URL><d:href> /c/inbox/ </d:href></c:schedule-inbox-URL>
+            <d:displayname>Work</d:displayname>
+          </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        let r = &parse_multistatus(xml).unwrap().responses[0];
+        let set = &r
+            .prop("urn:ietf:params:xml:ns:caldav:supported-calendar-component-set")
+            .unwrap()
+            .children;
+        assert_eq!(set.len(), 2);
+        assert_eq!(set[0].name, "urn:ietf:params:xml:ns:caldav:comp");
+        assert_eq!(set[0].attribute("name"), Some("VEVENT"));
+        assert_eq!(set[0].attribute("x"), None);
+        assert_eq!(
+            set[1].attributes,
+            [("name".into(), "VTODO".into()), ("x".into(), "1".into())]
+        );
+        let inbox = &r
+            .prop("urn:ietf:params:xml:ns:caldav:schedule-inbox-URL")
+            .unwrap()
+            .children;
+        assert_eq!(inbox[0].name, "DAV:href");
+        assert_eq!(inbox[0].text, "/c/inbox/");
+        // Text only: no children, the text is the value.
+        assert!(r.prop("DAV:displayname").unwrap().children.is_empty());
+        assert_eq!(r.found("DAV:displayname"), Some("Work"));
+        // Items keep their previous form: no attribute text.
+        assert_eq!(
+            r.found("urn:ietf:params:xml:ns:caldav:supported-calendar-component-set"),
+            Some("urn:ietf:params:xml:ns:caldav:comp urn:ietf:params:xml:ns:caldav:comp")
         );
     }
 

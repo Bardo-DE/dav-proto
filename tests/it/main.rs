@@ -5,3 +5,5 @@ mod api;
 #[cfg(feature = "discover")]
 mod discover;
 mod fixtures;
+mod rfc;
+mod writes;

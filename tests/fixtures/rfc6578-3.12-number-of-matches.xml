@@ -1,0 +1,4 @@
+<!-- RFC 6578 section 3.12: the 507 error body for a limit the server cannot honour (the XML declaration is left out so this comment can come first). -->
+<D:error xmlns:D="DAV:">
+  <D:number-of-matches-within-limits/>
+</D:error>

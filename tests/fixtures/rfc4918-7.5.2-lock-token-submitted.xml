@@ -1,0 +1,6 @@
+<!-- RFC 4918 section 7.5.2: the 423 error body for deleting a member of a locked collection (the XML declaration is left out so this comment can come first). -->
+<D:error xmlns:D="DAV:">
+  <D:lock-token-submitted>
+    <D:href>/locked/</D:href>
+  </D:lock-token-submitted>
+</D:error>

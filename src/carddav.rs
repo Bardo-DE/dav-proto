@@ -45,20 +45,7 @@ impl Props {
     #[must_use]
     pub fn of(response: &Response) -> Self {
         let found = |name: &str| response.found(name).map(str::to_owned);
-        let hrefs = |name: &str| -> Vec<String> {
-            // The entries list an href's text and any other child by its qualified name; a
-            // principal or home set holds only hrefs, or `DAV:unauthenticated`, which is none.
-            response
-                .found_items(name)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter(|item| !item.starts_with(DAV))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let hrefs = |name: &str| response.found_hrefs(name);
         Props {
             resource: response
                 .found(RESOURCETYPE)

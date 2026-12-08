@@ -2,6 +2,7 @@
 
 use crate::multistatus::Multistatus;
 use crate::names::GETETAG;
+use crate::precondition::{Violation, parse_error};
 
 /// One change a sync-collection report lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,9 +89,11 @@ pub fn parse_sync_collection(status: &Multistatus) -> SyncReply {
 ///
 /// A whole-request 507 is not one: a cut-short report is a 207 with a 507 response inside it
 /// ([`SyncEnd::Truncated`]), and a 507 for the request is the server's own storage failing.
+/// The body is read by [`parse_error`], so only a `DAV:error` that names the condition counts,
+/// not any text that mentions it.
 #[must_use]
 pub fn token_expired(http_status: u16, body: &str) -> bool {
-    matches!(http_status, 403 | 409 | 412) && body.contains("valid-sync-token")
+    matches!(http_status, 403 | 409 | 412) && parse_error(body).contains(&Violation::ValidSyncToken)
 }
 
 #[cfg(test)]
